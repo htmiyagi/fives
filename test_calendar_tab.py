@@ -36,6 +36,12 @@ class Base(unittest.TestCase):
         connected.start()
         self.addCleanup(connected.stop)
 
+    def fake(self, thing, name, **how):
+        """Swap thing.name for a fake for this one test (undone afterwards)."""
+        patcher = mock.patch.object(thing, name, **how)
+        self.addCleanup(patcher.stop)
+        return patcher.start()
+
 
 class ReadingGoogle(Base):
     def test_timed_event(self):
@@ -255,12 +261,6 @@ class Deleting(Base):
         self.fake(ct, "_now", return_value=NOW)
         self.fake(ct.gc, "call", side_effect=self.fake_google)
 
-    def fake(self, thing, name, **how):
-        """Swap thing.name for a fake for this one test (undone afterwards)."""
-        patcher = mock.patch.object(thing, name, **how)
-        self.addCleanup(patcher.stop)
-        return patcher.start()
-
     def add(self, title, start, event_id, repeats=False):
         item = google_event(title, start, repeats=repeats)
         item["id"] = event_id
@@ -355,6 +355,74 @@ class Deleting(Base):
         rex_tool = {fn.__name__: fn for fn in tools.TOOLS}["delete_event"]
         ct.gc.call.side_effect = RuntimeError("boom")
         self.assertIn("went wrong", rex_tool("Gym"))
+
+
+class AddingFromRex(Base):
+    """add_event: Rex's tool. The model splits the sentence; the code works out the dates. NOW is Mon Dec 14, 9 am."""
+    def setUp(self):
+        super().setUp()
+        self.sent = []                                              # what the fake Google was asked to add
+        self.fake(ct, "_now", return_value=NOW)
+        self.fake(ct, "local_zone", return_value="America/Los_Angeles")
+        self.fake(ct.gc, "call", side_effect=lambda method, path, body=None, **_: self.sent.append(body) or {})
+
+    def test_timed_event(self):
+        reply = ct.add_event("date with Steffie", day="tonight", start="6pm", end="8pm")
+        body = self.sent[0]
+        self.assertEqual(body["summary"], "date with Steffie")
+        self.assertEqual(body["start"]["dateTime"], "2026-12-14T18:00:00")
+        self.assertEqual(body["end"]["dateTime"], "2026-12-14T20:00:00")
+        self.assertEqual(reply, "Added 'date with Steffie' on Mon Dec 14, 6:00 pm - 8:00 pm.")
+
+    def test_no_end_means_one_hour(self):
+        ct.add_event("Dentist", day="Friday", start="3pm")
+        self.assertEqual(self.sent[0]["end"]["dateTime"], "2026-12-18T16:00:00")
+
+    def test_ending_after_midnight_ends_the_next_day(self):
+        ct.add_event("Party", day="Friday", start="11pm", end="1am")
+        self.assertEqual(self.sent[0]["end"]["dateTime"], "2026-12-19T01:00:00")
+
+    def test_no_time_is_an_all_day_event(self):
+        reply = ct.add_event("Exam", day="Dec 18")
+        self.assertEqual(self.sent[0]["start"], {"date": "2026-12-18"})
+        self.assertEqual(self.sent[0]["end"], {"date": "2026-12-19"})      # Google's all-day end is the next day
+        self.assertEqual(reply, "Added 'Exam' on Fri Dec 18, all day.")
+
+    def test_no_day_means_today(self):
+        ct.add_event("Gym", start="6pm")
+        self.assertEqual(self.sent[0]["start"]["dateTime"], "2026-12-14T18:00:00")
+
+    def test_times_in_different_spellings(self):
+        for spoken, clock in (("6:30 pm", "18:30"), ("18:00", "18:00"), ("6 P.M.", "18:00"), ("noon", "12:00"),
+                              ("7am", "07:00"), ("12am", "00:00")):
+            self.assertEqual(ct.read_clock(spoken).strftime("%H:%M"), clock, spoken)
+        for unclear in ("6", "sixish", "25:00", ""):
+            self.assertIsNone(ct.read_clock(unclear), unclear)
+
+    def test_unclear_day_or_time_adds_nothing(self):
+        self.assertTrue(ct.add_event("Gym", day="asdf").startswith("Couldn't tell which day"))
+        self.assertTrue(ct.add_event("Gym", start="sixish").startswith("Couldn't tell what time"))
+        self.assertTrue(ct.add_event("Gym", start="6pm", end="later").startswith("Couldn't tell what time"))
+        self.assertTrue(ct.add_event("Gym", end="8pm").startswith("Couldn't add"))   # an end with no start
+        self.assertTrue(ct.add_event("  ", start="6pm").startswith("Couldn't add"))
+        self.assertEqual(self.sent, [])
+
+    def test_not_connected(self):
+        with mock.patch.object(ct.gc, "connected", return_value=False):
+            self.assertIn("isn't connected", ct.add_event("Gym", start="6pm"))
+        self.assertEqual(self.sent, [])
+
+    def test_google_saying_no_is_a_sentence(self):
+        ct.gc.call.side_effect = GoogleError("Google Calendar said no (400)", 400)
+        reply = ct.add_event("Gym", start="6pm")
+        self.assertTrue(reply.startswith("Couldn't add 'Gym'"))
+        self.assertIn("400", reply)
+
+    def test_rex_has_the_tool_and_it_never_crashes(self):
+        import tools
+        rex_tool = {fn.__name__: fn for fn in tools.TOOLS}["add_event"]
+        ct.gc.call.side_effect = RuntimeError("boom")
+        self.assertIn("went wrong", rex_tool("Gym", start="6pm"))
 
 
 class Importing(unittest.TestCase):

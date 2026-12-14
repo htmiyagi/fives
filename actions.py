@@ -206,6 +206,7 @@ def now_playing() -> str:
 # HUB PROCESS ONLY for now: the drafts live in the FIVES window's memory. Rex runs in main.py (another program),
 # so Rex tools will need a way to hand drafts to the window first (like eyes_link's tab requests). Until then,
 # don't give these to Rex: a model could call add_events then add_drafts with nobody looking.
+# (Rex has its own add_event in calendar_tab.py, which adds ONE event straight away: Hoyu's call, 2026-12-14.)
 # ---------------------------------------------------------------------------
 @action("show_calendar", "Open the CALENDAR tab: what's coming up, and a box to type plans into.")
 def show_calendar() -> str:
