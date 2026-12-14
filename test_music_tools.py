@@ -32,6 +32,9 @@ class FakeSpotify(unittest.TestCase):
                         "/me/player": {"is_playing": True}}      # after play, the servers say it's playing
         self.songs = {"get lucky": GET_LUCKY}            # what the fake search can find
         self.fail_next_play_with = None                  # set to 404 to pretend no device is awake
+        patcher = mock.patch("music_tools._rex_list_found", None)    # each test starts without Rex's playlist
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.settings = dict(settings.DEFAULTS)          # pretend Settings, so your real settings.json is never read
         patcher = mock.patch("music_tools.settings.get", lambda key: self.settings[key])
         patcher.start()
@@ -73,10 +76,49 @@ class FakeSpotify(unittest.TestCase):
 
 
 class PlayMusicTests(FakeSpotify):
-    def test_plays_a_song_by_its_uri(self):
+    def test_a_song_plays_from_rex_list_so_back_works(self):   # real bug: a lone song can't go back
         reply = music_tools.play_music("Get Lucky", "song")
         self.assertEqual(reply, "Playing Get Lucky by Daft Punk.")
-        self.assertEqual(self.sent, [("PUT", "/me/player/play", {"uris": ["spotify:track:lucky"]}, {})])
+        self.assertIn(("POST", "/me/playlists", {"name": "Rex", "public": False,
+                                                  "description": music_tools.REX_LIST_ABOUT}, {}), self.sent)
+        self.assertIn(("POST", "/playlists/new1/items", {"uris": ["spotify:track:lucky"]}, {}), self.sent)
+        self.assertEqual(self.sent[-1], ("PUT", "/me/player/play", {"context_uri": "spotify:playlist:new1",
+                                                                     "offset": {"uri": "spotify:track:lucky"}}, {}))
+
+    def test_rex_list_turns_shuffle_and_repeat_off(self):   # or a shuffled Rex list plays random old songs
+        music_tools.play_music("Get Lucky")
+        self.assertIn(("PUT", "/me/player/shuffle", None, {"state": "false"}), self.sent)
+        self.assertIn(("PUT", "/me/player/repeat", None, {"state": "off"}), self.sent)
+
+    def test_a_song_already_in_rex_list_moves_to_the_end(self):   # never twice: back must find the one before
+        music_tools.play_music("Get Lucky")
+        paths = [(method, path) for method, path, _, _ in self.sent if path == "/playlists/new1/items"]
+        self.assertEqual(paths, [("DELETE", "/playlists/new1/items"), ("POST", "/playlists/new1/items")])
+
+    def test_existing_rex_list_is_used_not_made_again(self):
+        self.answers["/me/playlists"] = {"items": [GYM, {"id": "rex1", "uri": "spotify:playlist:rex1",
+                                                         "name": "Rex", "owner": {"id": "me"}}], "next": None}
+        self.answers["/me"] = {"id": "me"}
+        music_tools.play_music("Get Lucky")
+        self.assertNotIn("/me/playlists", [path for _, path, _, _ in self.sent])
+        self.assertEqual(self.sent[-1][2]["context_uri"], "spotify:playlist:rex1")
+
+    def test_rex_list_keeps_only_the_newest_songs(self):
+        old = [{"item": {"uri": f"spotify:track:old{n}"}} for n in range(2)]
+        self.answers["/playlists/new1/items"] = {"total": music_tools.REX_LIST_MAX + 2, "items": old}
+        music_tools.play_music("Get Lucky")
+        self.assertIn(("DELETE", "/playlists/new1/items",
+                       {"items": [{"uri": "spotify:track:old0"}, {"uri": "spotify:track:old1"}]}, {}), self.sent)
+
+    def test_rex_list_trouble_still_plays_the_song_the_old_way(self):
+        def list_broken(method, path, body=None, **params):
+            if path.startswith("/playlists/"):
+                raise SpotifyError("server hiccup", 500)
+            return self.fake_call(method, path, body, **params)
+        with mock.patch("spotify_connect.call", list_broken):
+            reply = music_tools.play_music("Get Lucky")
+        self.assertEqual(reply, "Playing Get Lucky by Daft Punk.")
+        self.assertEqual(self.sent[-1][2], {"uris": ["spotify:track:lucky"]})
 
     def test_my_playlist_is_found_by_a_close_name_and_shuffled_first(self):
         reply = music_tools.play_music("chil", "playlist", shuffle=True)
@@ -124,11 +166,117 @@ class PlayMusicTests(FakeSpotify):
 
     def test_wakes_spotify_and_retries_when_no_device_is_active(self):
         self.fail_next_play_with = 404
-        self.answers["/me/player/devices"] = {"devices": [{"id": "mac", "is_active": False}]}
+        self.answers["/me/player/devices"] = {"devices": [{"id": "mac", "type": "Computer", "is_active": False}]}
         with mock.patch("music_tools.subprocess.run"):   # don't really open the Spotify app
             reply = music_tools.play_music("Get Lucky")
         self.assertEqual(reply, "Playing Get Lucky by Daft Punk.")
         self.assertEqual(self.sent[-1][3], {"device_id": "mac"})
+
+
+MAC = {"id": "mac", "name": "Fives", "type": "Computer", "is_active": False}
+ECHO = {"id": "echo", "name": "Hiyu's Echo Dot", "type": "Speaker", "is_active": True}
+MOVE_TO = "/me/player"                                   # Spotify's "transfer playback" address
+
+
+class WhichDeviceTests(FakeSpotify):
+    """Real bug (Nov 2026): 'play limit break x survivor' came out of the Echo Dot, because that's where
+    Spotify last played. Now music plays on this Mac unless you name a speaker."""
+
+    def setUp(self):
+        super().setUp()
+        patcher = mock.patch("music_tools._mac_name", lambda: "Fives")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def moves(self):
+        return [body for method, path, body, _ in self.sent if path == MOVE_TO]
+
+    def test_moves_music_from_the_echo_dot_to_this_mac(self):
+        self.answers["/me/player/devices"] = {"devices": [MAC, ECHO]}
+        music_tools.play_music("Get Lucky")
+        self.assertEqual(self.moves(), [{"device_ids": ["mac"], "play": False}])
+        self.assertEqual(self.sent[0][1], MOVE_TO)       # moved BEFORE pressing play
+
+    def test_doesnt_move_when_this_mac_is_already_playing(self):
+        self.answers["/me/player/devices"] = {"devices": [{**MAC, "is_active": True}, {**ECHO, "is_active": False}]}
+        music_tools.play_music("Get Lucky")
+        self.assertEqual(self.moves(), [])
+
+    def test_saying_alexa_plays_on_the_echo_dot(self):
+        self.answers["/me/player/devices"] = {"devices": [{**MAC, "is_active": True}, {**ECHO, "is_active": False}]}
+        reply = music_tools.play_music("Get Lucky", speaker="Alexa")
+        self.assertEqual(reply, "Playing Get Lucky by Daft Punk.")
+        self.assertEqual(self.moves(), [{"device_ids": ["echo"], "play": False}])
+
+    def test_on_my_echo_dot_works_like_my_for_playlists(self):
+        self.answers["/me/player/devices"] = {"devices": [{**MAC, "is_active": True}, {**ECHO, "is_active": False}]}
+        music_tools.play_music("Get Lucky", speaker="my echo dot")
+        self.assertEqual(self.moves(), [{"device_ids": ["echo"], "play": False}])
+
+    def test_speaker_left_in_the_song_name_is_split_off(self):   # Rex forgot to fill in speaker
+        self.answers["/me/player/devices"] = {"devices": [{**MAC, "is_active": True}, {**ECHO, "is_active": False}]}
+        reply = music_tools.play_music("Get Lucky on my Echo Dot")
+        self.assertEqual(reply, "Playing Get Lucky by Daft Punk.")
+        self.assertEqual(self.moves(), [{"device_ids": ["echo"], "play": False}])
+
+    def test_a_song_with_on_in_its_name_stays_whole(self):
+        lean = {**GET_LUCKY, "uri": "spotify:track:lean", "name": "Lean On Me", "artists": [{"name": "Bill Withers"}]}
+        self.songs["lean on me"] = lean
+        self.answers["/me/player/devices"] = {"devices": [{**MAC, "is_active": True}, {**ECHO, "is_active": False}]}
+        reply = music_tools.play_music("Lean On Me")
+        self.assertEqual(reply, "Playing Lean On Me by Bill Withers.")
+        self.assertEqual(self.moves(), [])                # "me" isn't a speaker, so it stays on this Mac
+
+    def test_my_computer_means_this_mac(self):              # real bug: "No speaker called 'my computer'"
+        self.answers["/me/player/devices"] = {"devices": [MAC, ECHO]}
+        reply = music_tools.play_music("Get Lucky", speaker="my computer")
+        self.assertEqual(reply, "Playing Get Lucky by Daft Punk.")
+        self.assertEqual(self.moves(), [{"device_ids": ["mac"], "play": False}])
+
+    def test_any_way_of_saying_mac_means_this_mac(self):
+        devices = [MAC, ECHO]
+        for said in ("my mac", "my macbook air", "the imac", "hoyus mac", "my laptop", "Fives"):
+            self.assertEqual(music_tools._named_device(devices, said), MAC, said)
+
+    def test_another_macs_name_beats_this_mac(self):
+        other = {"id": "imac", "name": "Hoyu's iMac", "type": "Computer", "is_active": False}
+        self.assertEqual(music_tools._named_device([MAC, other], "hoyu's imac"), other)
+
+    def echo_jumps_to_wham(self):
+        """Pretend the Echo Dot refused the song and skipped to the next one in the queue (what really happened)."""
+        self.app = {"state": "playing", "title": "Last Christmas"}   # the Mac app is a remote, showing the Echo
+        self.answers["/me/player/devices"] = {"devices": [MAC, ECHO]}
+        self.answers["/me/player"] = {"is_playing": True, "device": ECHO,
+                                      "item": {"uri": "spotify:track:wham", "name": "Last Christmas"}}
+
+    def test_speaker_refusing_a_song_says_so_and_pauses_what_snuck_in(self):
+        self.echo_jumps_to_wham()
+        reply = music_tools.play_music("Get Lucky", speaker="my echo dot")
+        self.assertEqual(reply, "Hiyu's Echo Dot can't play Get Lucky by Daft Punk: Spotify won't allow that song "
+                                "there. Want it on this Mac instead?")
+        self.assertIn(("PUT", "/me/player/pause", None, {}), self.sent)
+
+    def test_on_the_mac_the_old_message_stays(self):
+        self.echo_jumps_to_wham()
+        self.answers["/me/player"]["device"] = MAC
+        reply = music_tools.play_music("Get Lucky")
+        self.assertTrue(reply.startswith("Spotify said yes to Get Lucky"), reply)
+        self.assertNotIn(("PUT", "/me/player/pause", None, {}), self.sent)
+
+    def test_unknown_speaker_says_what_spotify_can_see(self):
+        self.answers["/me/player/devices"] = {"devices": [MAC, ECHO]}
+        reply = music_tools.play_music("Get Lucky", speaker="bathroom")
+        self.assertEqual(reply, "No speaker called 'bathroom'. Spotify can see: Fives, Hiyu's Echo Dot.")
+        self.assertEqual(self.sent, [])                  # nothing was played anywhere
+
+    def test_opens_spotify_here_when_only_the_echo_dot_is_awake(self):
+        self.answers["/me/player/devices"] = {"devices": [ECHO]}
+        def app_opens(*args, **kwargs):                  # pretend "open -a Spotify" makes the Mac show up
+            self.answers["/me/player/devices"] = {"devices": [MAC, ECHO]}
+        with mock.patch("music_tools.subprocess.run", app_opens), \
+             mock.patch("music_tools.threading.Thread"):  # don't start the window-hiding thread
+            music_tools.play_music("Get Lucky")
+        self.assertEqual(self.moves(), [{"device_ids": ["mac"], "play": False}])
 
     def test_my_playlist_with_filler_words_plays_yours(self):
         reply = music_tools.play_music("my gym playlist", "playlist", shuffle=True)
@@ -160,7 +308,7 @@ class PlayMusicTests(FakeSpotify):
         with mock.patch("spotify_connect.get", side_effect=SpotifyError("down", 500)):
             self.assertEqual(music_tools.playlist_note(), "")
 
-    def test_a_song_goes_straight_to_the_app(self):   # the bug: the servers' song-play said OK and stopped the music
+    def test_a_song_falls_back_to_the_app(self):   # the bug: the servers' song-play said OK and stopped the music
         self.app = {"state": "playing", "title": "Imagine", "artist": "John Lennon"}
         def app_hears(command):
             self.told.append(command)
@@ -169,8 +317,7 @@ class PlayMusicTests(FakeSpotify):
         with mock.patch("spotify._tell", app_hears):
             reply = music_tools.play_music("Get Lucky", "song")
         self.assertEqual(reply, "Playing Get Lucky by Daft Punk.")
-        self.assertEqual(self.told, ['play track "spotify:track:lucky"'])
-        self.assertNotIn("/me/player/play", [path for _, path, _, _ in self.sent])     # servers never asked
+        self.assertEqual(self.told, ['play track "spotify:track:lucky"'])   # Rex's list didn't start, the app did
 
     def test_a_playlist_the_servers_ignore_gets_pressed_in_the_app(self):
         self.app = {"state": "stopped"}                  # the servers say OK, nothing happens

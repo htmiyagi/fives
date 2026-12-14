@@ -51,7 +51,14 @@ CHECK_TRIES = 6              # after pressing play, look this many times to see 
 CHECK_EVERY = 0.25           # ...this many seconds apart (so we wait at most ~1.5s)
 WAKE_UP_SECONDS = 10        # how long we wait for the Spotify app to show up after opening it
 HIDE_SPOTIFY_SECONDS = 8    # how long after opening Spotify we keep hiding its window (it pops up while loading)
+ALEXA_WORDS = {"alexa", "echo", "echo dot"}   # what people call an Amazon speaker
+SPEAKER_WORDS = {"speaker", "device"}          # said around a device's name ("the kitchen speaker")
+COMPUTER_WORDS = {"computer", "mac", "macbook", "imac", "laptop", "desktop", "here"}   # any of these = this Mac
 SPOTIFY_BUNDLE_ID = "com.spotify.client"     # macOS's ID for the Spotify app
+REX_LIST_NAME = "Rex"       # Rex's private playlist: single songs play FROM it so "go back" works
+REX_LIST_ABOUT = "Songs Rex played, so going back works. FIVES keeps it short."
+REX_LIST_MAX = 50           # keep only the last this-many songs in it
+_rex_list_found = None      # Rex's playlist once we've found or made it (so we only look once)
 MAX_PLAYLISTS = 200         # stop reading your playlists after this many (Spotify hands them out 50 at a time)
 ADD_LIMIT = 100             # Spotify adds at most 100 songs per request
 WORD_CUTOFF = 0.75          # how alike two words must be to count as the same word ("blak" ~ "black")
@@ -218,17 +225,82 @@ def _keep_spotify_hidden() -> None:
         time.sleep(0.1)
 
 
+def _devices() -> list[dict]:
+    """Every place Spotify can play right now (this Mac, an Echo Dot, a phone...)."""
+    return spotify_connect.get("/me/player/devices").get("devices") or []
+
+
+def _mac_name() -> str:
+    """This Mac's name (System Settings > General > About). Spotify uses it as the Mac's device name."""
+    return subprocess.run(["scutil", "--get", "ComputerName"], capture_output=True, text=True).stdout.strip()
+
+
+def _this_mac(devices: list[dict]) -> dict | None:
+    """The Spotify app on THIS Mac, from the device list. None if it isn't open."""
+    computers = [d for d in devices if d.get("type") == "Computer"]
+    named = [d for d in computers if d.get("name") == _mac_name()]
+    return (named or computers or [None])[0]        # another computer is a better guess than a speaker
+
+
+def _named_device(devices: list[dict], speaker: str) -> dict | None:
+    """The device you named ("kitchen", "my phone", "alexa"), or None if nothing matches."""
+    wanted = " ".join(w for w in without_filler(speaker).split() if w.lower() not in SPEAKER_WORDS) or speaker
+    if wanted.lower().strip() in ALEXA_WORDS:       # people say "Alexa", Spotify says "Hiyu's Echo Dot"
+        wanted = "echo"
+    name = best_name_match(wanted, [d.get("name", "") for d in devices])
+    if name:                                        # a real device name wins ("fives", or another Mac's name)
+        return next((d for d in devices if d.get("name") == name), None)
+    if COMPUTER_WORDS & set(_words(wanted)):        # "my macbook air", "hoyus mac": Spotify only knows "Fives"
+        return _this_mac(devices)
+    return None
+
+
+def split_speaker(what: str, devices: list[dict]) -> tuple[str, str]:
+    """'jingle bells on my echo dot' -> ('jingle bells', 'my echo dot'). A backup, like says_mine: in case Rex
+    leaves the speaker inside the song name. Only splits if the end is a REAL device, so 'Lean On Me' stays whole."""
+    cut = what.lower().rfind(" on ")                # the LAST " on ", so "Rock On" songs keep their own
+    if cut <= 0:
+        return what, ""
+    song, speaker = what[:cut].strip(), what[cut + len(" on "):].strip()
+    if song and _named_device(devices, speaker):
+        return song, speaker
+    return what, ""
+
+
+def _send_music_to(speaker: str) -> str:
+    """Point Spotify at the right device BEFORE playing: the speaker you named, or else this Mac.
+    Without this, Spotify plays wherever you last listened (that's how a song ended up on the Echo Dot).
+    Returns "" when ready, or a sentence saying what went wrong."""
+    devices = _devices()
+    if speaker.strip():
+        target = _named_device(devices, speaker)
+        if not target:
+            names = ", ".join(d.get("name", "?") for d in devices) or "nothing"
+            return f"No speaker called '{speaker}'. Spotify can see: {names}."
+    else:
+        target = _this_mac(devices)
+        if not target:
+            if not any(d.get("is_active") for d in devices):
+                return ""                           # nothing playing anywhere: _on_a_device opens the app here
+            mac_id = _wake_spotify()                # something else is playing: open Spotify here first
+            if not mac_id:
+                return "Couldn't open Spotify on this Mac. Open the Spotify app and try again."
+            target = {"id": mac_id}
+    if not target.get("is_active"):                 # "transfer playback": move Spotify to that device
+        spotify_connect.call("PUT", "/me/player", {"device_ids": [target["id"]], "play": False})
+    return ""
+
+
 def _wake_spotify() -> str | None:
-    """Open the Spotify app and wait for it to show up as a device. Returns its device id, or None."""
+    """Open the Spotify app and wait for it to show up as a device. Returns this Mac's device id, or None."""
     # -g = don't jump to the front, -j = start hidden. Spotify ignores -j and pops up anyway, so we hide it too.
     subprocess.run(["open", "-g", "-j", "-a", "Spotify"], capture_output=True)
     threading.Thread(target=_keep_spotify_hidden, daemon=True).start()
     deadline = time.time() + WAKE_UP_SECONDS
     while time.time() < deadline:
-        devices = spotify_connect.get("/me/player/devices").get("devices") or []
-        if devices:
-            active = [d for d in devices if d.get("is_active")]
-            return (active or devices)[0].get("id")
+        mac = _this_mac(_devices())                 # wait for THIS Mac, not just any device (like the Echo Dot)
+        if mac:
+            return mac.get("id")
         time.sleep(1)
     return None
 
@@ -277,7 +349,7 @@ def never_crash(fn):
 
 @never_crash
 def play_music(what: str, kind: str = "song", shuffle: bool | None = None, mine: bool = False,
-               artist: str = "") -> str:
+               artist: str = "", speaker: str = "") -> str:
     """Play music on Spotify: a song, album, artist, or playlist. Your own playlists are checked first.
 
     Args:
@@ -287,6 +359,8 @@ def play_music(what: str, kind: str = "song", shuffle: bool | None = None, mine:
             Leave it empty otherwise, even if you think you know who sings it.
         shuffle: True to shuffle, False to play in order. Leave it out unless the user said which.
         mine: True if the user said "my" or "mine" (their own playlist, never one from all of Spotify).
+        speaker: Where to play, ONLY if the user named a device ("on my echo dot" -> "my echo dot"). Leave it empty
+            otherwise: empty plays on this Mac.
     """
     if not spotify_connect.connected():
         return NOT_CONNECTED
@@ -294,6 +368,8 @@ def play_music(what: str, kind: str = "song", shuffle: bool | None = None, mine:
     if kind not in KINDS:
         return f"I can play a song, album, artist, or playlist, not a '{kind}'."
     try:
+        if not speaker and " on " in what.lower():     # backup: Rex left "on my echo dot" in the song name
+            what, speaker = split_speaker(what, _devices())
         item, everything = _find_my_playlist(what) if kind == "playlist" else (None, [])
         if kind == "playlist" and not item and (mine or says_mine(what)):   # "my" never plays a stranger's playlist
             return f"No playlist called '{without_filler(what)}' in your library. Yours: {_list_names(everything)}."
@@ -302,7 +378,14 @@ def play_music(what: str, kind: str = "song", shuffle: bool | None = None, mine:
             return f"Couldn't find a {kind} called '{what}'{_by(artist)} on Spotify."
         if shuffle is None and kind != "song":           # you didn't say: use your PLAY ORDER setting
             shuffle = ORDERS.get(settings.get("play_order"))
+        problem = _send_music_to(speaker)
+        if problem:
+            return problem
         if not _press_play(item, shuffle):
+            refused_by = _refused_on_speaker(item)
+            if refused_by:
+                return (f"{refused_by} can't play {_describe(item)}: Spotify won't allow that song there. "
+                        "Want it on this Mac instead?")
             return (f"Spotify said yes to {_describe(item)}, but nothing started playing. "
                     "Try pressing play in the Spotify app, then ask me again.")
     except SpotifyError as err:
@@ -326,6 +409,20 @@ def _start(item: dict, shuffle: bool | None, device_id: str | None) -> None:
     # A song is played by itself; an album / artist / playlist is played as a "context" (the whole thing)
     body = {"uris": [item["uri"]]} if item.get("type") == "track" else {"context_uri": item["uri"]}
     spotify_connect.call("PUT", "/me/player/play", body, **_with_device({}, device_id))
+
+
+def _refused_on_speaker(item: dict) -> str:
+    """Did a speaker refuse the song? Some songs aren't allowed on some speakers (seen Nov 2026: Mariah Carey's
+    All I Want for Christmas on an Echo Dot). The speaker skips to the next song in the queue instead, which is
+    how Wham's Last Christmas snuck in. If so, pause the song that snuck in and return the speaker's name, else ""."""
+    player = spotify_connect.get("/me/player") or {}
+    device = player.get("device") or {}
+    now = (player.get("item") or {}).get("uri")
+    if device.get("type") == "Computer" or not now or now == item.get("uri"):
+        return ""                                   # on a Mac, or the right song: not a speaker refusing it
+    if player.get("is_playing"):
+        spotify_connect.call("PUT", "/me/player/pause")
+    return device.get("name") or "That speaker"
 
 
 def _instead(item: dict, artist: str) -> str:
@@ -367,14 +464,75 @@ def _started(item: dict, before: dict) -> bool:
 def _press_play(item: dict, shuffle: bool | None) -> bool:
     """Start the music, and make sure it really started. True if it's playing.
 
-    Songs go straight to the Spotify app on this Mac (AppleScript): the servers' "play this one song" says OK but
-    STOPS the music (tested Nov 2026, every time). Playlists, albums and artists go through the servers, which
-    start on a properly shuffled song; if that doesn't take, the app gets pressed directly."""
+    Songs play FROM Rex's own playlist (see _play_from_rex_list), so going back works. If that fails they go
+    straight to the Spotify app (AppleScript): the servers' "play this one song" says OK but STOPS the music
+    (tested Nov 2026, every time). Playlists, albums and artists go through the servers, which start on a
+    properly shuffled song; if that doesn't take, the app gets pressed directly."""
+    if item.get("type") == "track" and _play_from_rex_list(item):
+        return True
     if item.get("type") == "track" and spotify.is_running():
         return _play_in_app(item)
     before = spotify.status() if spotify.is_running() else {}
     _on_a_device(lambda device_id: _start(item, shuffle, device_id))
     return _wait_for(lambda: _started(item, before)) or _play_in_app(item)
+
+
+# ---- Rex's song list: why "go back" works ----------------------------------------------------------------
+# A song played on its own has NO list behind it, so Spotify turns "previous" off (it says so: skipping_prev).
+# You never notice in daily life because you always tap songs inside something (a playlist, an album, search).
+# So Rex does the same: every song it plays goes at the end of a private "Rex" playlist and plays FROM there.
+#     "play A", "play B"  ->  Rex playlist: [A][▶ B]  ->  ⏮⏮ (FIVES, the app, your phone) goes back to A
+def _play_from_rex_list(song: dict) -> bool:
+    """Play one song from Rex's playlist. True if it really started; False means use the old way instead."""
+    try:
+        rex = _add_to_rex_list(song)
+        before = spotify.status() if spotify.is_running() else {}
+        _on_a_device(lambda device_id: _start_rex_list(rex, song, device_id))
+    except SpotifyError as err:
+        if err.status in (401, 403):                # account problems (signed out, no Premium): tell the user
+            raise
+        return False                                # anything else: Rex's list is a nice-to-have, use the old way
+    return _wait_for(lambda: _started(song, before))
+
+
+def _rex_list() -> dict:
+    """Rex's private playlist, found in your library (or made the first time). Remembered after that."""
+    global _rex_list_found
+    if _rex_list_found is None:
+        mine = [p for p in _my_playlists() if p.get("name") == REX_LIST_NAME and _is_mine(p)]
+        _rex_list_found = mine[0] if mine else spotify_connect.call(
+            "POST", "/me/playlists", {"name": REX_LIST_NAME, "public": False, "description": REX_LIST_ABOUT})
+    return _rex_list_found
+
+
+def _add_to_rex_list(song: dict) -> dict:
+    """Put the song at the END of Rex's list and keep the list short. Returns the playlist."""
+    rex = _rex_list()
+    path = f"/playlists/{rex['id']}/items"
+    # Take it out first, so it's never in there twice: "back" has to land on the song played BEFORE this one
+    spotify_connect.call("DELETE", path, {"items": [{"uri": song["uri"]}]})
+    spotify_connect.call("POST", path, {"uris": [song["uri"]]})
+    total = spotify_connect.get(path, limit=1).get("total") or 0
+    if total > REX_LIST_MAX:                        # drop the oldest songs off the front
+        oldest = spotify_connect.get(path, limit=min(total - REX_LIST_MAX, 50)).get("items") or []
+        uris = [entry["item"]["uri"] for entry in oldest if entry.get("item")]
+        if uris:
+            spotify_connect.call("DELETE", path, {"items": [{"uri": uri} for uri in uris]})
+    return rex
+
+
+def _start_rex_list(rex: dict, song: dict, device_id: str | None) -> None:
+    """Shuffle and repeat off (they're player-wide switches, and a shuffled Rex list would play random old
+    songs), then play the playlist starting AT this song."""
+    for setting, off in (("shuffle", "false"), ("repeat", "off")):
+        try:
+            spotify_connect.call("PUT", f"/me/player/{setting}", **_with_device({"state": off}, device_id))
+        except SpotifyError as err:
+            if err.status != 403:                   # 403 "Restriction violated": play anyway (see _start)
+                raise
+    rex_uri = rex.get("uri") or f"spotify:playlist:{rex['id']}"
+    body = {"context_uri": rex_uri, "offset": {"uri": song["uri"]}}
+    spotify_connect.call("PUT", "/me/player/play", body, **_with_device({}, device_id))
 
 
 def _play_in_app(item: dict) -> bool:
