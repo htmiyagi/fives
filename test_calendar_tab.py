@@ -11,6 +11,7 @@ from unittest import mock
 
 import calendar_parse as cp
 import calendar_tab as ct
+import confirm_box
 from google_connect import GoogleError
 
 NOW = datetime(2026, 12, 14, 9, 0)      # a Monday morning
@@ -250,7 +251,7 @@ class Deleting(Base):
         self.events = []                                            # what the fake Google calendar holds
         self.deleted = []                                           # ids the fake Google was told to delete
         self.searched = []                                          # the timeMin of each search
-        self.box = self.fake(ct.confirm_box, "ask", return_value=True)
+        self.box = self.fake(confirm_box, "ask", return_value=True)
         self.fake(ct, "_now", return_value=NOW)
         self.fake(ct.gc, "call", side_effect=self.fake_google)
 
@@ -354,6 +355,15 @@ class Deleting(Base):
         rex_tool = {fn.__name__: fn for fn in tools.TOOLS}["delete_event"]
         ct.gc.call.side_effect = RuntimeError("boom")
         self.assertIn("went wrong", rex_tool("Gym"))
+
+
+class Importing(unittest.TestCase):
+    def test_the_fives_window_can_load_the_calendar(self):
+        """hub.py imports calendar_tab, then defines its own Ticker class. If calendar_tab loaded confirm_box (which
+        has a Ticker too) at import time, FIVES would crash on start. This runs that in a fresh Python."""
+        import subprocess, sys
+        code = "import calendar_tab, sys; assert 'confirm_box' not in sys.modules"
+        self.assertEqual(subprocess.run([sys.executable, "-c", code]).returncode, 0)
 
 
 class TimeZone(unittest.TestCase):

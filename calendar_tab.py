@@ -24,7 +24,6 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, tzinfo
 
 import calendar_parse as cp
-import confirm_box
 import google_connect as gc
 from google_connect import GoogleError
 
@@ -349,6 +348,9 @@ def _delete_one(title: str, matches: list[Event], on: date | None) -> str:
         return f"Couldn't delete '{event.title}': Google didn't say which event it is."
     # The box shows the EXACT title and day, so a wrong match gets caught by the person, not deleted
     just_one = " Just this one; the other repeats stay." if event.repeats else ""
+    # Imported here, not at the top: confirm_box defines window classes (like Ticker) that clash with hub.py's
+    # when the FIVES window loads this file. Only one class per name is allowed in a program.
+    import confirm_box
     if not confirm_box.ask(f"Delete {_describe(event)}?{just_one}"):
         return f"Didn't delete '{event.title}': it wasn't confirmed in the passcode box."
     try:
