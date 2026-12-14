@@ -38,6 +38,7 @@ import sys
 import threading
 import time
 import urllib.request
+from datetime import datetime
 from pathlib import Path
 
 import objc
@@ -46,11 +47,13 @@ from AppKit import (NSAffineTransform, NSAppearance, NSApplication, NSBackingSto
                     NSGraphicsContext, NSImage, NSKernAttributeName, NSMakeRect, NSScreen, NSShadow, NSString, NSTrackingArea, NSURL,
                     NSView, NSVisualEffectView, NSWindow, NSZeroRect)
 from Foundation import NSData, NSObject, NSTimer
-from AppKit import NSColorSpace
+from AppKit import NSColorSpace, NSPasteboard, NSPasteboardTypeString
 from PyObjCTools import AppHelper
 from Quartz import (CGContextBeginTransparencyLayer, CGContextEndTransparencyLayer, CGContextSetBlendMode,
                     kCGBlendModeDestinationIn)   # Quartz comes with pyautogui, nothing new to install
 
+import actions
+import calendar_tab as ct
 import eyes_link
 import google_connect as gc
 import settings
@@ -91,8 +94,9 @@ NAVY = (0.04, 0.17, 0.46)        # dark blue for drawing on a bright button
 
 # ---- where everything sits (top-left origin, design units) -----------------------------------------
 PAGE = (20, 84, 960, 540)        # the tab's page. 960 x 540 is 16:9, the shape of the eyes picture
-TAB_ORDER = [("eyes", "EYES"), ("brain", "BRAIN"), ("settings", "SETTINGS")]
-TABS = {name: (150 + i * 188, 14, 176, 56) for i, (name, _) in enumerate(TAB_ORDER)}
+TAB_ORDER = [("eyes", "EYES"), ("brain", "BRAIN"), ("settings", "SETTINGS"), ("calendar", "CALENDAR")]
+TAB_W, TAB_STEP, TAB_TEXT = 158, 166, 18    # each tab's width, how far apart they start, label size (4 tabs fit)
+TABS = {name: (150 + i * TAB_STEP, 14, TAB_W, 56) for i, (name, _) in enumerate(TAB_ORDER)}
 CLOSE = (W - 44, 42, 17)         # centre x, centre y, radius
 GRIP = (W - 36, H - 36, 36, 36)
 ROWS = [                         # the SETTINGS tab: (settings.py key, title, what it means)
@@ -383,7 +387,7 @@ def icon(name, cx, cy, c):
     elif name == "spotify":                              # three sound waves
         for k, (rx, ry) in enumerate(((13, 5.5), (10, 4.5), (7, 3.5))):
             stroke(ellipse(cx, cy - 6 + k * 7 + ry, rx, ry, 0, 200, 340, 12), c, 2.4 - k * 0.3)
-    elif name == "google":                               # a calendar page with two rings on top
+    elif name in ("google", "calendar"):                 # a calendar page with two rings on top
         stroke([(cx - 11, cy - 8), (cx + 11, cy - 8), (cx + 11, cy + 10), (cx - 11, cy + 10), (cx - 11, cy - 8)], c, 1.8)
         stroke([(cx - 11, cy - 2), (cx + 11, cy - 2)], c, 1.6)
         for dx in (-5, 5):
@@ -395,7 +399,7 @@ def icon(name, cx, cy, c):
             stroke([(cx + dx, cy - half), (cx + dx, cy + half)], c, 2.4)
 
 
-# ---- the three tabs' pages --------------------------------------------------------------------------
+# ---- the tabs' pages -------------------------------------------------------------------------------
 def page(fill=BLUE, alpha=0.07):
     pill(PAGE, (8, 20, 8, 8), "br", fill=fill, fill_alpha=alpha, stroke=SKY, width=1.0, stroke_alpha=0.25)
 
@@ -741,7 +745,7 @@ def draw_google():
         n = st.events
         text_mid("Signed in, but your calendar didn't answer yet. It should work in a moment." if n is None else
                  f"You have {n} event{'' if n == 1 else 's'} in the next 7 days.", W / 2, 346, 15, PALE, False, 0.8)
-        text_mid("The CALENDAR tab that shows them comes next.", W / 2, 370, 15, PALE, False, 0.8, 0.8)
+        text_mid("Open the CALENDAR tab to see them.", W / 2, 370, 15, PALE, False, 0.8, 0.8)
     elif step == "error":
         badge(W / 2, 216, "bang")
         text_mid("THAT DIDN'T WORK", W / 2, 268, 20, WHITE, True, 4.0)
@@ -778,6 +782,190 @@ def draw_row_buttons(buttons):
         plate(rect, fill=BLUE, fill_alpha=(0.75 if hov else 0.50) if main else (0.30 if hov else 0.06),
               stroke=WHITE if hov else SKY, width=1.3, stroke_alpha=0.95, glow=(10 if hov else 5) if main else 0)
         text_mid(label, rect[0] + rect[2] / 2, rect[1] + 12, 13, WHITE, True, 2.5)
+
+
+# ---- the CALENDAR tab: what's coming up on the left, type-your-plans box and drafts on the right ---------
+# The logic (Google, drafts) is calendar_tab.py. LAYOUT CALLS FOR HOYU: every position is a constant here.
+CAL_AGENDA = (48, 104, 410, 500)            # the COMING UP list: x, y, width, height
+CAL_ROW = 27                                # one agenda line
+CAL_TIME_W = 92                             # the agenda's time column
+CAL_REFRESH = (CAL_AGENDA[0] + CAL_AGENDA[2] - 112, 100, 112, 32)
+CAL_RECONNECT = (CAL_AGENDA[0], 236, 220, 44)
+CAL_BOX = (500, 134, 456, 120)              # the type-your-plans box
+CAL_BOX_TEXT = 17                           # its letter size
+CAL_PARSE = (500, 264, 130, 40)
+CAL_DRAFT_Y = 318                           # the DRAFTS heading; the cards start under it
+CAL_CARD_H, CAL_CARD_GAP, CAL_CARDS = 66, 6, 3   # card height, gap, how many fit before "+N MORE"
+CAL_ADD = (956 - 270, 568, 270, 44)
+CAL_CONNECT = (W / 2 - 180, 330, 360, 50)
+RETURN_KEYS = (36, 76)                      # Return, and Enter on the number pad
+BACKSPACE_KEY = 51
+COMMAND = 1 << 20                           # the Cmd key's bit in an event's modifierFlags()
+
+
+def fit(s, size, width, bold=False, kern=0.8):
+    """Cut a line short with "..." so it fits in `width`."""
+    if text_width(s, size, bold, kern) <= width:
+        return s
+    while s and text_width(s + "...", size, bold, kern) > width:
+        s = s[:-1]
+    return s + "..."
+
+
+def draft_card(i):
+    return (CAL_BOX[0], CAL_DRAFT_Y + 30 + i * (CAL_CARD_H + CAL_CARD_GAP), CAL_BOX[2], CAL_CARD_H)
+
+
+def card_buttons(i):
+    """A draft card's EDIT and REMOVE buttons."""
+    x, y, w, h = draft_card(i)
+    return [(f"cal:edit:{i}", (x + w - 172, y + 17, 70, 32), "EDIT"),
+            (f"cal:remove:{i}", (x + w - 94, y + 17, 84, 32), "REMOVE")]
+
+
+def calendar_buttons():
+    """Everything you can click on the CALENDAR tab: (name, rectangle)."""
+    if not gc.connected():
+        return [("cal:connect", CAL_CONNECT)]
+    out = [("cal:refresh", CAL_REFRESH), ("cal:parse", CAL_PARSE)]
+    if gc.needs_reconnect():
+        out.append(("cal:reconnect", CAL_RECONNECT))
+    if not ct.tab.adding:                   # while sending, the cards stay put
+        for i in range(min(len(ct.tab.drafts), CAL_CARDS)):
+            out += [(name, rect) for name, rect, _ in card_buttons(i)]
+        if ct.tab.drafts:
+            out.append(("cal:add", CAL_ADD))
+    return out
+
+
+def press_calendar(what):
+    if what in ("connect", "reconnect"):
+        actions.run("connect_google")
+        S.tab = "settings"                  # the sign-in walkthrough lives on the SETTINGS tab
+    elif what == "refresh":
+        ct.refresh(force=True)
+    elif what == "parse":
+        ct.parse_typed()
+    elif what == "add":
+        ct.tab.note = actions.run("add_drafts")
+    elif what.startswith("edit:"):
+        ct.edit_draft(int(what[5:]))
+    elif what.startswith("remove:"):
+        ct.remove_draft(int(what[7:]))
+
+
+def calendar_key(event):
+    """A key on the CALENDAR tab. Return = new line, Cmd+Return = PARSE, Cmd+V = paste."""
+    code, cmd = event.keyCode(), bool(event.modifierFlags() & COMMAND)
+    chars = str(event.characters() or "")
+    if code in RETURN_KEYS:
+        ct.parse_typed() if cmd else ct.type_text("\n")
+    elif code == BACKSPACE_KEY:
+        ct.backspace()
+    elif cmd and chars.lower() == "v":
+        ct.type_text(str(NSPasteboard.generalPasteboard().stringForType_(NSPasteboardTypeString) or ""))
+    elif not cmd:
+        ct.type_text(chars)                 # arrows and other special keys aren't "printable", so they're dropped
+    S.dirty = True
+
+
+def draw_agenda():
+    x, y, w, h = CAL_AGENDA
+    t = ct.tab
+    text("COMING UP", x, y, 22, WHITE, True, 5.0, glow=6)
+    draw_page_button("cal:refresh", CAL_REFRESH, "REFRESH")
+    y += 50
+    if gc.needs_reconnect():
+        paragraph("Google signed FIVES out (this happens if you removed FIVES in your Google account). "
+                  "Press RECONNECT and sign in again.", x, y, w, 15)
+        draw_walk_buttons([("cal:reconnect", CAL_RECONNECT, "RECONNECT", True)])
+        return
+    if t.agenda_error:
+        paragraph(t.agenda_error[:1].upper() + t.agenda_error[1:] + ".", x, y, w, 15)
+        return
+    if not t.events:
+        busy = t.loading or not t.loaded_at
+        text("LOADING..." if busy else f"Nothing in the next {ct.AGENDA_DAYS} days.", x, y, 15, PALE, busy, 1.5)
+        return
+    now, day, bottom = datetime.now(), None, CAL_AGENDA[1] + h
+    for k, event in enumerate(t.events):
+        heading = event.start.date() != day
+        if y + CAL_ROW * (2 if heading else 1) > bottom:          # out of room: say how many are hidden
+            text(f"+ {len(t.events) - k} MORE", x, y + 4, 13, SKY, True, 3.0)
+            return
+        if heading:
+            day = event.start.date()
+            text(ct.day_label(day, now), x, y + 8, 13, SKY, True, 3.0)
+            stroke([(x + 130, y + 17), (x + w, y + 17)], BLUE, 1.0, 0.35)
+            y += CAL_ROW
+        text(ct.time_text(event), x, y + 4, 15, PALE, False, 0.8)
+        if event.repeats:                                        # the "it repeats" dot
+            oval(x + CAL_TIME_W - 10, y + 14, 3, fill=SKY, glow=4)
+        text(fit(event.title, 16, w - CAL_TIME_W, True), x + CAL_TIME_W, y + 3, 16, WHITE, True, 0.8)
+        y += CAL_ROW
+
+
+def draw_type_box():
+    x, y, w, h = CAL_BOX
+    t, size = ct.tab, CAL_BOX_TEXT
+    text("TYPE YOUR PLANS", x, y - 32, 16, WHITE, True, 4.0)
+    plate(CAL_BOX, fill=NAVY, fill_alpha=0.45, stroke=SKY, width=1.3, stroke_alpha=0.85, glow=4)
+    step = size * 1.4
+    if not t.typed:
+        for k, example in enumerate(("CS31 hw due Friday 11pm", "Discussion every Mon/Wed 2pm until Dec 5")):
+            text(example, x + 14, y + 12 + k * step, size, GREY, False, 0.8, 0.6)
+    lines = []
+    for raw in t.typed.split("\n"):
+        lines += wrap(raw, size, w - 28) or [""]
+    shown = lines[-int((h - 20) // step):]                        # long text: show the end, where you're typing
+    for k, line in enumerate(shown):
+        text(line, x + 14, y + 12 + k * step, size, WHITE, False, 0.8)
+    if int(time.time() * 2) % 2 == 0:                             # the blinking caret, after the last letter
+        last = (shown[-1] if shown and t.typed else "") + (" " if t.typed.endswith(" ") else "")
+        cx, cy = x + 16 + text_width(last, size, False, 0.8), y + 12 + (len(shown) - 1 if t.typed else 0) * step
+        stroke([(cx, cy + 2), (cx, cy + size * 1.25)], SKY, 1.6, 1.0, glow=4)
+    draw_page_button("cal:parse", CAL_PARSE, "PARSE")
+    paragraph(t.note, CAL_PARSE[0] + CAL_PARSE[2] + 16, CAL_PARSE[1] - 2, w - CAL_PARSE[2] - 16, 13, PALE)
+
+
+def draw_drafts():
+    t = ct.tab
+    if not t.drafts:
+        return
+    text(f"DRAFTS ({len(t.drafts)})", CAL_BOX[0], CAL_DRAFT_Y, 16, WHITE, True, 4.0)
+    for i, draft in enumerate(t.drafts[:CAL_CARDS]):
+        x, y, w, h = draft_card(i)
+        plate((x, y, w, h), fill=BLUE, fill_alpha=0.12, stroke=WHITE if draft.needs_review else SKY, width=1.2,
+              stroke_alpha=0.95 if draft.needs_review else 0.5, glow=8 if draft.needs_review else 0)
+        room = w - 196                                            # what's left of the card beside its buttons
+        text(fit(draft.title, 16, room, True), x + 14, y + 6, 16, WHITE, True, 0.8)
+        when, _, repeat = ct.draft_when(draft).partition("  |  ")
+        text(fit(when, 13, room), x + 14, y + 28, 13, PALE, False, 0.8)
+        third = "NEEDS REVIEW: no date found, this one is a guess" if draft.needs_review else repeat
+        text(fit(third, 12, room), x + 14, y + 46, 12, WHITE if draft.needs_review else SKY, draft.needs_review, 0.8)
+        if not t.adding:
+            for name, rect, label in card_buttons(i):
+                draw_page_button(name, rect, label)
+    if len(t.drafts) > CAL_CARDS:
+        text(f"+ {len(t.drafts) - CAL_CARDS} MORE", CAL_BOX[0], CAL_ADD[1] + 14, 13, SKY, True, 2.0)
+    if t.adding:
+        spinner(CAL_ADD[0] + CAL_ADD[2] / 2, CAL_ADD[1] + CAL_ADD[3] / 2, 14)
+    else:
+        draw_walk_buttons([("cal:add", CAL_ADD, "ADD TO CALENDAR", True)])
+
+
+def draw_calendar():
+    page()
+    if not gc.connected():
+        text_mid("CALENDAR", W / 2, 200, 30, WHITE, True, 8.0, glow=8)
+        text_mid("Connect your Google Calendar once to see what's coming up and add plans by typing.",
+                 W / 2, 262, 16, PALE, False, 0.8)
+        draw_walk_buttons([("cal:connect", CAL_CONNECT, "CONNECT GOOGLE CALENDAR", True)])
+        return
+    stroke([(480, 104), (480, 610)], BLUE, 1.0, 0.3)            # the line between the two halves
+    draw_agenda()
+    draw_type_box()
+    draw_drafts()
 
 
 # ---- the WHEEL page (EDIT on the WHEEL row): reorder, remove and add the wheel's wedges --------------
@@ -1098,7 +1286,7 @@ def draw():
             oval(bx, by, 20, fill=NAVY, fill_alpha=0.5, stroke=SKY, width=1.4, stroke_alpha=0.75)
         icon(name, bx, by, NAVY if on else PALE)
         text(f"0{k + 1}", x + h + 1, y + 8, 11, WHITE if on else GREY, True, 2.5, 0.8)
-        text(label, x + h, y + 19, 21, WHITE if on else PALE, True, 3.0)
+        text(label, x + h, y + 20, TAB_TEXT, WHITE if on else PALE, True, 2.2)
 
     status = eyes_status()
     word = {"on": "EYES ON", "waking": "WAKING UP", "off": "EYES OFF"}[status]
@@ -1117,13 +1305,14 @@ def draw():
     for dx in (-1, 1):
         stroke([(cx - 5.5 * dx, cy - 5.5), (cx + 5.5 * dx, cy + 5.5)], WHITE if hov else PALE, 2.0)
 
-    {"eyes": draw_eyes, "brain": draw_brain, "settings": draw_settings}[S.tab]()
+    {"eyes": draw_eyes, "brain": draw_brain, "settings": draw_settings, "calendar": draw_calendar}[S.tab]()
 
     # bottom strip: a hint for this tab, and the resize dots
     text("FIVES  //  HOME", 28, H - 22, 10, GREY, False, 3.0, 0.7)
     hint = {"eyes": "C  HAND CONTROL      M  MUSIC      H  VIEW      Q  QUIT",
             "brain": "THE ORB IS BRIGHT WHEN THE LOCAL MODEL IS READY",
-            "settings": "CLICK OR PINCH TO CHANGE"}[S.tab]
+            "settings": "CLICK OR PINCH TO CHANGE",
+            "calendar": "ONE PLAN PER LINE      CMD + RETURN  PARSE"}[S.tab]
     text(hint, W - 52 - text_width(hint, 10, False, 2.5), H - 22, 10, GREY, False, 2.5, 0.8)
     for dx, dy in ((0, 0), (-9, 0), (0, -9)):
         oval(W - 16 + dx, H - 16 + dy, 2.2, fill=WHITE if S.hover == "grip" else SKY, fill_alpha=0.9)
@@ -1143,6 +1332,8 @@ def buttons():
         out += [(name, rect) for name, rect, _, _ in google_buttons()]
     elif S.tab == "settings" and S.wheel_page:
         out += wheel_page_buttons()
+    elif S.tab == "calendar":
+        out += calendar_buttons()
     elif S.tab == "settings":
         rows = []
         for i, (key, _, _) in enumerate(ROWS):
@@ -1198,6 +1389,8 @@ def press(name):
         gc.press(name[3:])
     elif name.startswith("wheel:"):
         press_wheel(name[6:])
+    elif name.startswith("cal:"):
+        press_calendar(name[4:])
     elif name.startswith("set:"):
         _, key, option = name.split(":", 2)
         settings.put(key, option)
@@ -1346,6 +1539,9 @@ class HubView(NSView):
 
     def keyDown_(self, event):
         try:
+            if S.tab == "calendar" and gc.connected():         # typing goes into the type-your-plans box
+                calendar_key(event)
+                return
             key_pressed(str(event.charactersIgnoringModifiers() or "")[:1].lower())
         except Exception as e:
             print("hub key error:", e)
@@ -1386,6 +1582,8 @@ class Ticker(NSObject):
         elif asked:
             show_tab(asked)
         tell_eyes_where()
+        if S.tab == "calendar":
+            ct.refresh()                    # only really asks Google every REFRESH_SECONDS
         redraw = S.dirty
         data = link.newest() if watching else None
         if data is not None:

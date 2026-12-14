@@ -122,11 +122,20 @@ def day_label(day: date, now: datetime) -> str:
     return day.strftime("%a %b %d").upper().replace(" 0", " ")
 
 
+def clock(moment: datetime) -> str:
+    """'2:00 pm' (no leading zero)."""
+    return moment.strftime("%I:%M %p").lstrip("0").lower()
+
+
 def time_text(event: Event) -> str:
     """'2:00 pm', or 'all day'."""
-    if event.all_day:
-        return "all day"
-    return event.start.strftime("%I:%M %p").lstrip("0").lower()
+    return "all day" if event.all_day else clock(event.start)
+
+
+def draft_when(draft: cp.Draft) -> str:
+    """A draft card's second line: 'Fri Dec 18, 3:00 pm - 4:00 pm', plus how it repeats, if it does."""
+    when = f"{draft.start:%a %b} {draft.start.day}, {clock(draft.start)} - {clock(draft.end)}"
+    return f"{when}  |  {cp.recurrence_summary(draft.rrule)}" if draft.rrule else when
 
 
 def list_events(days: int = 3, now: datetime | None = None) -> str:

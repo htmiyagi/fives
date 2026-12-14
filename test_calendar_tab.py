@@ -151,6 +151,11 @@ class Drafts(Base):
         self.assertEqual(body["start"], {"dateTime": "2026-12-14T14:00:00", "timeZone": "America/Los_Angeles"})
         self.assertEqual(body["recurrence"], [draft.rrule])
 
+    def test_card_line(self):
+        self.assertEqual(ct.draft_when(cp.parse("Dentist Friday 3pm", now=NOW)[0]), "Fri Dec 18, 3:00 pm - 4:00 pm")
+        repeating = ct.draft_when(cp.parse("Discussion every Mon/Wed 2pm until Dec 5", now=NOW)[0])
+        self.assertTrue(repeating.startswith("Mon Dec 14, 2:00 pm - 3:00 pm  |  Weekly"), repeating)
+
     def test_one_time_event_has_no_recurrence(self):
         body = ct.event_body(cp.parse("Dentist Friday 3pm", now=NOW)[0], "America/Los_Angeles")
         self.assertNotIn("recurrence", body)
