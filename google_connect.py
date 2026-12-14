@@ -44,8 +44,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
 # Hoyu's "Desktop app" client (Google Cloud > Google Auth Platform > Clients > F.I.V.E.S.). Paste both in once.
-CLIENT_ID = ""
-CLIENT_SECRET = ""
+CLIENT_ID = "683774476384-jmmcnb1j076ecie0789l33f7cd494u5g.apps.googleusercontent.com"
+CLIENT_SECRET = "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"
 
 KEYS = Path(__file__).resolve().parent / "google_keys.json"
 PORT = 8755                                          # Spotify's listener uses 8754
