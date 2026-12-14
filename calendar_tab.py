@@ -30,6 +30,7 @@ AGENDA_DAYS = 4                  # the agenda shows today and the next 3 days
 REFRESH_SECONDS = 300            # re-check Google every 5 minutes while the tab is open
 MAX_EVENTS = 100                 # never ask Google for more than this many at once
 MAX_TYPED = 2000                 # how many characters the type-your-plans box holds
+CARDS_SHOWN = 3                  # draft cards the tab shows at once. ADD sends only these, so nothing goes unseen
 EVENTS_PATH = "/calendars/primary/events"
 
 
@@ -93,9 +94,9 @@ def fetch_agenda(now: datetime, days: int = AGENDA_DAYS) -> list[Event]:
 
 def refresh(force: bool = False) -> None:
     """Load the agenda again in the background, if it's been REFRESH_SECONDS (or force=True)."""
-    if not gc.connected() or tab.loading:
-        return
-    if not force and time.time() - tab.loaded_at < REFRESH_SECONDS:
+    if tab.loading or (not force and time.time() - tab.loaded_at < REFRESH_SECONDS):
+        return                           # the cheap checks first: the hub asks 30 times a second
+    if not gc.connected():               # (this one reads google_keys.json from disk)
         return
     tab.loading = True
     in_background(_load)
@@ -107,6 +108,8 @@ def _load() -> None:
         tab.agenda_error = ""
     except GoogleError as err:
         tab.agenda_error = str(err)
+    except Exception as err:             # anything unexpected: say so, never a silent empty agenda
+        tab.agenda_error = f"something unexpected went wrong ({err})"
     finally:
         tab.loading, tab.loaded_at = False, time.time()
 
@@ -225,35 +228,52 @@ def event_body(draft: cp.Draft, zone: str) -> dict:
 
 
 def add_all() -> str:
-    """ADD TO CALENDAR: send every draft to Google (in the background). Returns right away with a sentence."""
-    drafts = tab.drafts
-    if not drafts:
+    """ADD TO CALENDAR: send the drafts you can see (the first CARDS_SHOWN) to Google, in the background.
+    The rest move up to be checked next. Returns right away with a sentence, also shown as the tab's note."""
+    batch = tab.drafts[:CARDS_SHOWN]
+    refusal = _why_not_add(batch)
+    if refusal:
+        tab.note = refusal
+        return refusal
+    said = f"Adding {len(batch)} event{'s' if len(batch) != 1 else ''} to Google Calendar..."
+    tab.note, tab.adding = said, True                # BEFORE the thread starts, so its result note always wins
+    in_background(lambda: _add(batch))
+    return said
+
+
+def _why_not_add(batch: tuple) -> str:
+    """Why ADD can't run right now, or "" if it can."""
+    if not batch:
         return "No drafts to add. Type a plan and press PARSE first."
     if not gc.connected():
         return "Google Calendar isn't connected yet. Press CONNECT GOOGLE CALENDAR."
-    if any(d.needs_review for d in drafts):
+    if any(d.needs_review for d in batch):
         return "Fix or remove the drafts marked NEEDS REVIEW first."
     if tab.adding:
         return "Already adding, one moment."
-    tab.adding = True
-    in_background(lambda: _add(drafts))
-    return f"Adding {len(drafts)} event{'s' if len(drafts) != 1 else ''} to Google Calendar..."
+    return ""
 
 
-def _add(drafts: tuple) -> None:
+def _add(batch: tuple) -> None:
     zone, failed, problem = local_zone(), [], ""
     try:
-        for draft in drafts:
+        for draft in batch:
             try:
                 gc.call("POST", EVENTS_PATH, event_body(draft, zone))
             except GoogleError as err:
                 failed.append(draft)                 # keep it as a card, so nothing you typed is lost
                 problem = str(err)
-        added = len(drafts) - len(failed)
-        tab.drafts = tuple(failed)
-        tab.note = f"Added {added} event{'s' if added != 1 else ''} to Google Calendar."
+            except Exception as err:                 # anything unexpected: same, with a plain message
+                failed.append(draft)
+                problem = f"something unexpected went wrong ({err})"
+        added = len(batch) - len(failed)
+        # The batch's cards can't change while adding (EDIT / REMOVE are hidden), but new drafts may have been
+        # PARSEd meanwhile: keep those, after the ones that failed.
+        tab.drafts = tuple(failed) + tab.drafts[len(batch):]
+        note = f"Added {added} event{'s' if added != 1 else ''} to Google Calendar."
         if failed:
-            tab.note += f" {len(failed)} didn't go in ({problem}); still shown below."
+            note += f" {len(failed)} didn't go in ({problem}); still shown below."
+        tab.note = note
     finally:
         tab.adding = False
     refresh(force=True)                              # show the new events in the agenda

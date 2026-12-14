@@ -203,6 +203,9 @@ def now_playing() -> str:
 # ---------------------------------------------------------------------------
 # Calendar (the CALENDAR tab in the FIVES window). The logic is calendar_tab.py; Google is google_connect.py.
 # Adding is always two steps, "show me first": add_events makes draft cards, add_drafts sends them.
+# HUB PROCESS ONLY for now: the drafts live in the FIVES window's memory. Rex runs in main.py (another program),
+# so Rex tools will need a way to hand drafts to the window first (like eyes_link's tab requests). Until then,
+# don't give these to Rex: a model could call add_events then add_drafts with nobody looking.
 # ---------------------------------------------------------------------------
 @action("show_calendar", "Open the CALENDAR tab: what's coming up, and a box to type plans into.")
 def show_calendar() -> str:
@@ -220,6 +223,19 @@ def list_events(days: int = 3) -> str:
 def add_events(text: str) -> str:
     import calendar_tab
     return calendar_tab.draft_from(text)
+
+
+@action("parse_plans", "Turn what's typed in the CALENDAR tab's box into draft cards (the PARSE button).")
+def parse_plans() -> str:
+    import calendar_tab
+    return calendar_tab.parse_typed()
+
+
+@action("refresh_calendar", "Check Google again for what's coming up (the REFRESH button).")
+def refresh_calendar() -> str:
+    import calendar_tab
+    calendar_tab.refresh(force=True)
+    return "Checking Google Calendar for new events."
 
 
 @action("add_drafts", "Add the checked draft events to Google Calendar.")

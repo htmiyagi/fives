@@ -183,6 +183,32 @@ class Adding(Base):
         self.assertIn("Added 1", ct.tab.note)
         self.assertIn("Google said no (400)", ct.tab.note)
 
+    def test_only_the_cards_you_can_see_are_sent(self):
+        ct.draft_from("A tomorrow 7am; B tomorrow 8am; C tomorrow 9am; D tomorrow 10am; asdf qwerty", now=NOW)
+        with mock.patch.object(ct.gc, "call", return_value={}) as called, mock.patch.object(ct, "refresh"):
+            ct.add_all()                                            # the hidden NEEDS REVIEW one doesn't block
+        self.assertEqual(called.call_count, ct.CARDS_SHOWN)
+        self.assertEqual([d.title for d in ct.tab.drafts][0], "D")   # the rest moved up, to check next
+
+    def test_plans_parsed_while_adding_are_kept(self):
+        ct.draft_from("Gym tomorrow 7am", now=NOW)
+        def google_answers(*_):
+            ct.draft_from("Dentist Friday 3pm", now=NOW)            # typed while the send was still going
+            return {}
+        with mock.patch.object(ct.gc, "call", side_effect=google_answers), mock.patch.object(ct, "refresh"):
+            ct.add_all()
+        self.assertEqual([d.title for d in ct.tab.drafts], ["Dentist"])
+
+    def test_unexpected_errors_become_messages(self):
+        with mock.patch.object(ct, "fetch_agenda", side_effect=KeyError("items")):
+            ct.refresh(force=True)
+        self.assertIn("unexpected", ct.tab.agenda_error)
+        ct.draft_from("Gym tomorrow 7am", now=NOW)
+        with mock.patch.object(ct.gc, "call", side_effect=ValueError("bad reply")), mock.patch.object(ct, "refresh"):
+            ct.add_all()
+        self.assertEqual(len(ct.tab.drafts), 1)
+        self.assertIn("unexpected", ct.tab.note)
+
     def test_needs_review_blocks_adding(self):
         ct.draft_from("asdf qwerty", now=NOW)
         self.assertTrue(ct.tab.drafts[0].needs_review)
@@ -212,7 +238,8 @@ class Actions(Base):
         with mock.patch.object(ct, "fetch_agenda", side_effect=RuntimeError("boom")):
             said = actions.run("list_events", days=2)
         self.assertIn("went wrong", said)
-        for name in ("show_calendar", "list_events", "add_events", "add_drafts", "connect_google"):
+        for name in ("show_calendar", "list_events", "add_events", "parse_plans", "refresh_calendar", "add_drafts",
+                     "connect_google"):
             self.assertIn(name, actions.ACTIONS)
 
 

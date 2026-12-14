@@ -795,7 +795,7 @@ CAL_BOX = (500, 134, 456, 120)              # the type-your-plans box
 CAL_BOX_TEXT = 17                           # its letter size
 CAL_PARSE = (500, 264, 130, 40)
 CAL_DRAFT_Y = 318                           # the DRAFTS heading; the cards start under it
-CAL_CARD_H, CAL_CARD_GAP, CAL_CARDS = 66, 6, 3   # card height, gap, how many fit before "+N MORE"
+CAL_CARD_H, CAL_CARD_GAP = 66, 6            # draft card height and gap (how many show: ct.CARDS_SHOWN)
 CAL_ADD = (956 - 270, 568, 270, 44)
 CAL_CONNECT = (W / 2 - 180, 330, 360, 50)
 RETURN_KEYS = (36, 76)                      # Return, and Enter on the number pad
@@ -831,7 +831,7 @@ def calendar_buttons():
     if gc.needs_reconnect():
         out.append(("cal:reconnect", CAL_RECONNECT))
     if not ct.tab.adding:                   # while sending, the cards stay put
-        for i in range(min(len(ct.tab.drafts), CAL_CARDS)):
+        for i in range(min(len(ct.tab.drafts), ct.CARDS_SHOWN)):
             out += [(name, rect) for name, rect, _ in card_buttons(i)]
         if ct.tab.drafts:
             out.append(("cal:add", CAL_ADD))
@@ -843,11 +843,12 @@ def press_calendar(what):
         actions.run("connect_google")
         S.tab = "settings"                  # the sign-in walkthrough lives on the SETTINGS tab
     elif what == "refresh":
-        ct.refresh(force=True)
+        actions.run("refresh_calendar")
     elif what == "parse":
-        ct.parse_typed()
+        actions.run("parse_plans")
     elif what == "add":
-        ct.tab.note = actions.run("add_drafts")
+        actions.run("add_drafts")           # it writes its own note on the tab
+    # EDIT / REMOVE on one card are part of the drafts' own UI (like typing in the box), not actions
     elif what.startswith("edit:"):
         ct.edit_draft(int(what[5:]))
     elif what.startswith("remove:"):
@@ -859,7 +860,7 @@ def calendar_key(event):
     code, cmd = event.keyCode(), bool(event.modifierFlags() & COMMAND)
     chars = str(event.characters() or "")
     if code in RETURN_KEYS:
-        ct.parse_typed() if cmd else ct.type_text("\n")
+        actions.run("parse_plans") if cmd else ct.type_text("\n")
     elif code == BACKSPACE_KEY:
         ct.backspace()
     elif cmd and chars.lower() == "v":
@@ -933,7 +934,7 @@ def draw_drafts():
     if not t.drafts:
         return
     text(f"DRAFTS ({len(t.drafts)})", CAL_BOX[0], CAL_DRAFT_Y, 16, WHITE, True, 4.0)
-    for i, draft in enumerate(t.drafts[:CAL_CARDS]):
+    for i, draft in enumerate(t.drafts[:ct.CARDS_SHOWN]):
         x, y, w, h = draft_card(i)
         plate((x, y, w, h), fill=BLUE, fill_alpha=0.12, stroke=WHITE if draft.needs_review else SKY, width=1.2,
               stroke_alpha=0.95 if draft.needs_review else 0.5, glow=8 if draft.needs_review else 0)
@@ -941,13 +942,13 @@ def draw_drafts():
         text(fit(draft.title, 16, room, True), x + 14, y + 6, 16, WHITE, True, 0.8)
         when, _, repeat = ct.draft_when(draft).partition("  |  ")
         text(fit(when, 13, room), x + 14, y + 28, 13, PALE, False, 0.8)
-        third = "NEEDS REVIEW: no date found, this one is a guess" if draft.needs_review else repeat
+        third = "NEEDS REVIEW: no date found, so I guessed" if draft.needs_review else repeat
         text(fit(third, 12, room), x + 14, y + 46, 12, WHITE if draft.needs_review else SKY, draft.needs_review, 0.8)
         if not t.adding:
             for name, rect, label in card_buttons(i):
                 draw_page_button(name, rect, label)
-    if len(t.drafts) > CAL_CARDS:
-        text(f"+ {len(t.drafts) - CAL_CARDS} MORE", CAL_BOX[0], CAL_ADD[1] + 14, 13, SKY, True, 2.0)
+    if len(t.drafts) > ct.CARDS_SHOWN:
+        text(f"+ {len(t.drafts) - ct.CARDS_SHOWN} MORE AFTER THESE", CAL_BOX[0], CAL_ADD[1] + 14, 13, SKY, True, 2.0)
     if t.adding:
         spinner(CAL_ADD[0] + CAL_ADD[2] / 2, CAL_ADD[1] + CAL_ADD[3] / 2, 14)
     else:
