@@ -1,0 +1,254 @@
+"""
+calendar_tab.py - the CALENDAR tab's logic: what's coming up, and turning typed plans into Google Calendar events.
+No drawing here (hub.py draws the tab) and no sentence-reading rules (calendar_parse.py has those).
+
+    you type "CS31 hw due Friday 11pm"
+          │  PARSE
+          ▼
+    calendar_parse.parse() ──▶ drafts (shown as cards, you check them: "show me first")
+          │  ADD TO CALENDAR
+          ▼
+    google_connect.call("POST", ...) ──▶ Google Calendar ──▶ the agenda refreshes and shows it
+
+Slow things (talking to Google) run in a background thread, so the window never freezes. The tab's state lives in
+`tab` below, and hub.py reads it every time it draws.
+
+Try it from Terminal (after connecting Google in Settings):   python calendar_tab.py
+"""
+
+import os
+import threading
+import time
+from dataclasses import dataclass
+from datetime import date, datetime, timedelta, tzinfo
+
+import calendar_parse as cp
+import google_connect as gc
+from google_connect import GoogleError
+
+AGENDA_DAYS = 4                  # the agenda shows today and the next 3 days
+REFRESH_SECONDS = 300            # re-check Google every 5 minutes while the tab is open
+MAX_EVENTS = 100                 # never ask Google for more than this many at once
+MAX_TYPED = 2000                 # how many characters the type-your-plans box holds
+EVENTS_PATH = "/calendars/primary/events"
+
+
+@dataclass(frozen=True)
+class Event:
+    """One event in the agenda. start is a plain local time (all-day events start at midnight)."""
+    title: str
+    start: datetime
+    all_day: bool
+    repeats: bool                # part of a repeating event (the agenda draws a dot)
+
+
+class Tab:
+    """Everything the CALENDAR tab shows. Lists are tuples and get replaced whole, never changed in place, so a
+    background thread and the drawing code can't catch each other halfway through a change."""
+    def __init__(self):
+        self.typed = ""                  # what's in the type-your-plans box
+        self.drafts: tuple = ()          # calendar_parse.Draft cards, not added yet
+        self.events: tuple = ()          # the agenda (Event)
+        self.agenda_error = ""           # why the agenda couldn't load ("" = it's fine)
+        self.note = ""                   # one line about the last PARSE / ADD ("Added 2 events ...")
+        self.loading = False             # asking Google for the agenda right now
+        self.adding = False              # sending drafts to Google right now
+        self.loaded_at = 0.0             # when the agenda last loaded (time.time()), 0 = never
+
+
+tab = Tab()
+
+
+def in_background(job) -> None:
+    """Run job() in its own thread. (Tests swap this for "run it right now".)"""
+    threading.Thread(target=job, daemon=True).start()
+
+
+# ---- reading Google ----------------------------------------------------------------------------------
+def read_event(item: dict, here: tzinfo | None = None) -> Event | None:
+    """One event from Google's reply, or None if it's missing its start. `here` is the time zone to show it in
+    (None = this Mac's)."""
+    start = item.get("start", {})
+    try:
+        if "dateTime" in start:          # a timed event, e.g. "2026-12-14T14:00:00-08:00"
+            when = datetime.fromisoformat(start["dateTime"]).astimezone(here).replace(tzinfo=None)
+            all_day = False
+        elif "date" in start:            # an all-day event, e.g. "2026-12-15"
+            when, all_day = datetime.fromisoformat(start["date"]), True
+        else:
+            return None
+    except ValueError:
+        return None
+    return Event(item.get("summary") or "(no title)", when, all_day, "recurringEventId" in item)
+
+
+def fetch_agenda(now: datetime, days: int = AGENDA_DAYS) -> list[Event]:
+    """Events from the start of today until `days` days later, in order. Raises GoogleError."""
+    first = now.replace(hour=0, minute=0, second=0, microsecond=0).astimezone()   # local midnight, with its zone
+    found = gc.call("GET", EVENTS_PATH, timeMin=first.isoformat(), timeMax=(first + timedelta(days=days)).isoformat(),
+                    singleEvents="true", orderBy="startTime", maxResults=MAX_EVENTS)
+    events = (read_event(item) for item in found.get("items", []))
+    return [event for event in events if event is not None]
+
+
+def refresh(force: bool = False) -> None:
+    """Load the agenda again in the background, if it's been REFRESH_SECONDS (or force=True)."""
+    if not gc.connected() or tab.loading:
+        return
+    if not force and time.time() - tab.loaded_at < REFRESH_SECONDS:
+        return
+    tab.loading = True
+    in_background(_load)
+
+
+def _load() -> None:
+    try:
+        tab.events = tuple(fetch_agenda(datetime.now()))
+        tab.agenda_error = ""
+    except GoogleError as err:
+        tab.agenda_error = str(err)
+    finally:
+        tab.loading, tab.loaded_at = False, time.time()
+
+
+# ---- words for the agenda ----------------------------------------------------------------------------
+def day_label(day: date, now: datetime) -> str:
+    """TODAY / TOMORROW / WED DEC 16."""
+    gap = (day - now.date()).days
+    if gap == 0:
+        return "TODAY"
+    if gap == 1:
+        return "TOMORROW"
+    return day.strftime("%a %b %d").upper().replace(" 0", " ")
+
+
+def time_text(event: Event) -> str:
+    """'2:00 pm', or 'all day'."""
+    if event.all_day:
+        return "all day"
+    return event.start.strftime("%I:%M %p").lstrip("0").lower()
+
+
+def list_events(days: int = 3, now: datetime | None = None) -> str:
+    """The next few days as one sentence, e.g. 'Today: 2:00 pm Discussion. Tomorrow: all day Exam.'"""
+    now = now or datetime.now()
+    try:
+        events = fetch_agenda(now, max(1, min(int(days), 14)))
+    except GoogleError as err:
+        return f"Couldn't read your calendar: {str(err).rstrip('.')}."
+    if not events:
+        return f"Nothing on your calendar in the next {days} days."
+    by_day: dict[date, list[str]] = {}
+    for event in events:
+        by_day.setdefault(event.start.date(), []).append(f"{time_text(event)} {event.title}")
+    return " ".join(f"{day_label(day, now).capitalize()}: {', '.join(items)}." for day, items in by_day.items())
+
+
+# ---- the type-your-plans box ---------------------------------------------------------------------------
+def type_text(chars: str) -> None:
+    """Typed or pasted characters. Keeps letters and new lines; drops tabs, Esc and other control keys."""
+    kept = "".join(c for c in chars if c == "\n" or c.isprintable())
+    tab.typed = (tab.typed + kept)[:MAX_TYPED]
+
+
+def backspace() -> None:
+    tab.typed = tab.typed[:-1]
+
+
+# ---- drafts ------------------------------------------------------------------------------------------
+def draft_from(text: str, now: datetime | None = None) -> str:
+    """Turn sentences into draft cards (added to any already there). Returns a sentence saying what happened."""
+    new = tuple(cp.parse(text, now))
+    if not new:
+        return "Type a plan first, like: CS31 hw due Friday 11pm"
+    tab.drafts = tab.drafts + new
+    review = sum(d.needs_review for d in new)
+    said = f"Made {len(new)} draft{'s' if len(new) != 1 else ''}. Check them, then press ADD TO CALENDAR."
+    if review:
+        said += f" {review} NEEDS REVIEW: I couldn't read a date or time there."
+    tab.note = said
+    return said
+
+
+def parse_typed(now: datetime | None = None) -> str:
+    """PARSE: the box's text becomes drafts, and the box empties."""
+    said = draft_from(tab.typed, now)
+    if tab.drafts:
+        tab.typed = ""
+    return said
+
+
+def remove_draft(index: int) -> None:
+    if 0 <= index < len(tab.drafts):
+        tab.drafts = tab.drafts[:index] + tab.drafts[index + 1:]
+
+
+def edit_draft(index: int) -> None:
+    """EDIT: put the draft's sentence back in the box (to fix and PARSE again), and take the card away."""
+    if 0 <= index < len(tab.drafts):
+        raw = tab.drafts[index].raw
+        tab.typed = (tab.typed + "\n" if tab.typed else "") + raw
+        remove_draft(index)
+
+
+# ---- adding to Google ----------------------------------------------------------------------------------
+def local_zone() -> str:
+    """This Mac's time zone name, like "America/Los_Angeles" ("" if it can't tell). macOS keeps it as a link:
+    /etc/localtime -> /var/db/timezone/zoneinfo/America/Los_Angeles."""
+    target = os.path.realpath("/etc/localtime")
+    return target.split("zoneinfo/", 1)[1] if "zoneinfo/" in target else ""
+
+
+def _when(moment: datetime, zone: str) -> dict:
+    """Google's start/end. With a zone name: the plain local time plus the name (repeats follow daylight saving).
+    Without one: the exact moment with its offset, e.g. 15:00:00-08:00."""
+    if zone:
+        return {"dateTime": moment.isoformat(timespec="seconds"), "timeZone": zone}
+    return {"dateTime": moment.astimezone().isoformat(timespec="seconds"), "timeZone": "UTC"}
+
+
+def event_body(draft: cp.Draft, zone: str) -> dict:
+    """What we send Google to make one event."""
+    body = {"summary": draft.title, "start": _when(draft.start, zone), "end": _when(draft.end, zone)}
+    if draft.rrule:
+        body["recurrence"] = [draft.rrule]
+    return body
+
+
+def add_all() -> str:
+    """ADD TO CALENDAR: send every draft to Google (in the background). Returns right away with a sentence."""
+    drafts = tab.drafts
+    if not drafts:
+        return "No drafts to add. Type a plan and press PARSE first."
+    if not gc.connected():
+        return "Google Calendar isn't connected yet. Press CONNECT GOOGLE CALENDAR."
+    if any(d.needs_review for d in drafts):
+        return "Fix or remove the drafts marked NEEDS REVIEW first."
+    if tab.adding:
+        return "Already adding, one moment."
+    tab.adding = True
+    in_background(lambda: _add(drafts))
+    return f"Adding {len(drafts)} event{'s' if len(drafts) != 1 else ''} to Google Calendar..."
+
+
+def _add(drafts: tuple) -> None:
+    zone, failed, problem = local_zone(), [], ""
+    try:
+        for draft in drafts:
+            try:
+                gc.call("POST", EVENTS_PATH, event_body(draft, zone))
+            except GoogleError as err:
+                failed.append(draft)                 # keep it as a card, so nothing you typed is lost
+                problem = str(err)
+        added = len(drafts) - len(failed)
+        tab.drafts = tuple(failed)
+        tab.note = f"Added {added} event{'s' if added != 1 else ''} to Google Calendar."
+        if failed:
+            tab.note += f" {len(failed)} didn't go in ({problem}); still shown below."
+    finally:
+        tab.adding = False
+    refresh(force=True)                              # show the new events in the agenda
+
+
+if __name__ == "__main__":
+    print(list_events(AGENDA_DAYS))
