@@ -197,7 +197,7 @@ class Editing(unittest.TestCase):
         self.assertEqual(wl.remove(["music", "settings"], "music"), ["music", "settings"])
 
     def test_missing_lists_the_windows_not_on_the_wheel(self):
-        self.assertEqual(wl.missing(self.START), ["eyes"])
+        self.assertEqual(wl.missing(self.START), ["eyes", "calendar"])
 
     def test_add_goes_just_before_settings_when_settings_is_last(self):
         self.assertEqual(wl.add(self.START, "eyes"), ["music", "sketch", "brain", "eyes", "settings"])

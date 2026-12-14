@@ -151,7 +151,7 @@ def open_window(window: str) -> str:
     name = _window_name(window)
     if name is None:
         return f"FIVES has no window called '{window}'."
-    kind = "tab" if name in wheel_logic.HUB_TABS else "window"      # brain / eyes / settings are tabs
+    kind = "tab" if name in wheel_logic.HUB_TABS else "window"      # brain / eyes / settings / calendar are tabs
     return _send(name, "show", f"{name.capitalize()} {kind} opened.")
 
 
@@ -165,7 +165,7 @@ def hide_window(window: str) -> str:
     if name == "sketch":
         return put_away_sketch()          # the sketch window also has to forget where it was
     if name == HUB:
-        return _send(HUB, "hide", "FIVES window put away. Any BRAIN / EYES / SETTINGS wedge brings it back.")
+        return _send(HUB, "hide", "FIVES window put away. Any BRAIN / EYES / SETTINGS / CALENDAR wedge brings it back.")
     return _send(name, "hide", f"{name.capitalize()} window put away.")
 
 
@@ -198,6 +198,57 @@ for _word, _description in MUSIC_CONTROLS.items():
 def now_playing() -> str:
     import music_tools
     return music_tools.now_playing()
+
+
+# ---------------------------------------------------------------------------
+# Calendar (the CALENDAR tab in the FIVES window). The logic is calendar_tab.py; Google is google_connect.py.
+# Adding is always two steps, "show me first": add_events makes draft cards, add_drafts sends them.
+# HUB PROCESS ONLY for now: the drafts live in the FIVES window's memory. Rex runs in main.py (another program),
+# so Rex tools will need a way to hand drafts to the window first (like eyes_link's tab requests). Until then,
+# don't give these to Rex: a model could call add_events then add_drafts with nobody looking.
+# ---------------------------------------------------------------------------
+@action("show_calendar", "Open the CALENDAR tab: what's coming up, and a box to type plans into.")
+def show_calendar() -> str:
+    return open_window("calendar")
+
+
+@action("list_events", "Say what's on the calendar for the next few days.", {"days": "how many days, e.g. 3"})
+def list_events(days: int = 3) -> str:
+    import calendar_tab       # imported here so eyes.py doesn't load the calendar until it's used
+    return calendar_tab.list_events(days)
+
+
+@action("add_events", "Turn plans typed in plain words into draft events to check (nothing is added yet).",
+        {"text": "one plan per line or per ';', e.g. CS31 hw due Friday 11pm"})
+def add_events(text: str) -> str:
+    import calendar_tab
+    return calendar_tab.draft_from(text)
+
+
+@action("parse_plans", "Turn what's typed in the CALENDAR tab's box into draft cards (the PARSE button).")
+def parse_plans() -> str:
+    import calendar_tab
+    return calendar_tab.parse_typed()
+
+
+@action("refresh_calendar", "Check Google again for what's coming up (the REFRESH button).")
+def refresh_calendar() -> str:
+    import calendar_tab
+    calendar_tab.refresh(force=True)
+    return "Checking Google Calendar for new events."
+
+
+@action("add_drafts", "Add the checked draft events to Google Calendar.")
+def add_drafts() -> str:
+    import calendar_tab
+    return calendar_tab.add_all()
+
+
+@action("connect_google", "Open the GOOGLE CALENDAR sign-in walkthrough (in Settings).")
+def connect_google() -> str:
+    import google_connect
+    google_connect.start()
+    return "Opened the Google Calendar sign-in. Follow the steps in SETTINGS."
 
 
 if __name__ == "__main__":
