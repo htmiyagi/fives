@@ -22,6 +22,7 @@ import time
 import urllib.parse
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, tzinfo
+from datetime import time as TimeOfDay     # a time of day, like 6:00 pm (plain `time` is the clock module above)
 
 import calendar_parse as cp
 import google_connect as gc
@@ -281,6 +282,74 @@ def _add(batch: tuple) -> None:
     finally:
         tab.adding = False
     refresh(force=True)                              # show the new events in the agenda
+
+
+# ---- adding from Rex (Rex's add_event tool; tools.py puts it on the menu) ------------------------------------
+# Hoyu's call (2026-12-14): Rex adds straight away, no draft card. Rex's reply names the exact day and time, so a
+# wrong guess is easy to spot, and delete_event undoes it. The model splits the sentence into title / day / times
+# (it's good at words); this code works out the dates (it knows today's date, the model doesn't).
+CLOCK_FORMATS = ("%I%p", "%I:%M%p", "%H:%M")     # 6pm, 6:30pm, 18:00 (after spaces and dots are removed)
+CLOCK_WORDS = {"noon": TimeOfDay(12, 0), "midday": TimeOfDay(12, 0), "midnight": TimeOfDay(0, 0)}
+
+
+def read_clock(spoken: str) -> TimeOfDay | None:
+    """'6pm' / '6:30 P.M.' / '18:00' / 'noon' -> a time. None if unclear (a bare '6' could be am or pm)."""
+    squashed = spoken.lower().replace(" ", "").replace(".", "")
+    if squashed in CLOCK_WORDS:
+        return CLOCK_WORDS[squashed]
+    for layout in CLOCK_FORMATS:
+        try:
+            return datetime.strptime(squashed, layout).time()
+        except ValueError:
+            pass                                 # not this layout: try the next one
+    return None
+
+
+def add_event(title: str, day: str = "", start: str = "", end: str = "") -> str:
+    """Add one event to the user's Google Calendar right away. Use this to add events, never a Google Calendar link.
+    Split what the user said into the parts below; don't work out dates yourself.
+
+    Args:
+        title: Just the event's name, for example "date with Steffie" or "CS31 homework due".
+        day: Which day, in the user's words, for example "tonight", "tomorrow", "Friday", or "Dec 18". Empty = today.
+        start: When it starts, for example "6pm" or "6:30 pm". Leave it empty for an all-day event.
+        end: When it ends, for example "8pm". Leave it empty if the user didn't say (it lasts one hour).
+    """
+    if not title.strip():
+        return "Couldn't add: what's the event called?"
+    if end.strip() and not start.strip():
+        return "Couldn't add: there's an end time but no start time. When does it start?"
+    if not gc.connected():
+        return "Couldn't add: Google Calendar isn't connected yet. Press CONNECT in Settings."
+    now = _now()
+    on = cp.parse_date(day, now) if day.strip() else now.date()
+    if on is None:
+        return f"Couldn't tell which day '{day}' means. Try 'tomorrow', 'Friday', or 'Dec 18'."
+    times = [read_clock(t) if t.strip() else None for t in (start, end)]
+    for spoken, read in zip((start, end), times):
+        if spoken.strip() and read is None:
+            return f"Couldn't tell what time '{spoken}' means. Try '6pm' or '6:30 pm'."
+    body, said = _new_event(title.strip(), on, *times)
+    try:
+        gc.call("POST", EVENTS_PATH, body)
+    except GoogleError as err:
+        return f"Couldn't add '{title.strip()}': {str(err).rstrip('.')}."
+    return f"Added '{title.strip()}' on {said}."
+
+
+def _new_event(title: str, on: date, start: TimeOfDay | None, end: TimeOfDay | None) -> tuple[dict, str]:
+    """What we send Google, and how the reply says when ('Mon Dec 14, 6:00 pm - 8:00 pm')."""
+    if start is None:                            # all day. Google's all-day end is the day AFTER (it's exclusive)
+        after = on + timedelta(days=1)
+        body = {"summary": title, "start": {"date": on.isoformat()}, "end": {"date": after.isoformat()}}
+        return body, f"{_day_text(on)}, all day"
+    first = datetime.combine(on, start)
+    last = datetime.combine(on, end) if end else first + cp.DEFAULT_LENGTH
+    if last <= first:                            # "11pm to 1am" ends the next day
+        last += timedelta(days=1)
+    zone = local_zone()
+    body = {"summary": title, "start": _when(first, zone), "end": _when(last, zone)}
+    return body, f"{_day_text(on)}, {clock(first)} - {clock(last)}"
 
 
 # ---- deleting (Rex's delete_event tool; tools.py puts it on the menu) ----------------------------------------
