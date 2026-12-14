@@ -19,6 +19,7 @@ Try it from Terminal (after connecting Google in Settings):   python calendar_ta
 import os
 import threading
 import time
+import urllib.parse
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, tzinfo
 
@@ -30,6 +31,8 @@ AGENDA_DAYS = 4                  # the agenda shows today and the next 3 days
 REFRESH_SECONDS = 300            # re-check Google every 5 minutes while the tab is open
 MAX_EVENTS = 100                 # never ask Google for more than this many at once
 MAX_TYPED = 2000                 # how many characters the type-your-plans box holds
+SEARCH_DAYS = 14                 # delete_event looks this far ahead when no day is given
+MATCHES_LISTED = 5               # how many matches it names when it can't tell which one you mean
 CARDS_SHOWN = 3                  # draft cards the tab shows at once. ADD sends only these, so nothing goes unseen
 EVENTS_PATH = "/calendars/primary/events"
 
@@ -41,6 +44,7 @@ class Event:
     start: datetime
     all_day: bool
     repeats: bool                # part of a repeating event (the agenda draws a dot)
+    id: str = ""                 # Google's name for it, needed to delete it ("" = unknown)
 
 
 class Tab:
@@ -80,7 +84,7 @@ def read_event(item: dict, here: tzinfo | None = None) -> Event | None:
             return None
     except ValueError:
         return None
-    return Event(item.get("summary") or "(no title)", when, all_day, "recurringEventId" in item)
+    return Event(item.get("summary") or "(no title)", when, all_day, "recurringEventId" in item, item.get("id", ""))
 
 
 def fetch_agenda(now: datetime, days: int = AGENDA_DAYS) -> list[Event]:
@@ -277,6 +281,95 @@ def _add(batch: tuple) -> None:
     finally:
         tab.adding = False
     refresh(force=True)                              # show the new events in the agenda
+
+
+# ---- deleting (Rex's delete_event tool; tools.py puts it on the menu) ----------------------------------------
+#   "delete the dentist on Friday"
+#        │  find events whose title matches, on that day (or in the next SEARCH_DAYS)
+#        ▼
+#   exactly one? ──no──▶ a sentence: "Nothing called..." / "Didn't delete anything: 2 match..."
+#        │ yes
+#        ▼
+#   confirm_box.ask("Delete 'Dentist' on Fri Dec 18, 3:00 pm?")  ──no──▶ "Didn't delete..."
+#        │ yes
+#        ▼
+#   Google: DELETE that one event
+def _now() -> datetime:
+    """The time right now. (Its own function so tests can pretend it's a fixed day.)"""
+    return datetime.now()
+
+
+def delete_event(title: str, day: str = "") -> str:
+    """Delete one event from the user's Google Calendar, found by its title. Before anything is deleted, a FIVES
+    box pops up on screen and the user types their passcode there. You never need, ask for, or see the passcode.
+    For a repeating event, only that one day's copy is deleted.
+
+    Args:
+        title: The event's title, or part of it, for example "dentist" or "CS31 lecture".
+        day: Which day it's on, in plain words, for example "tomorrow", "Friday", or "Dec 18". Leave it empty to
+            look through the next two weeks.
+    """
+    if not title.strip():
+        return "Couldn't delete: which event? Say its title."
+    if not gc.connected():
+        return "Couldn't delete: Google Calendar isn't connected yet. Press CONNECT in Settings."
+    now = _now()
+    on = cp.parse_date(day, now) if day.strip() else None
+    if day.strip() and on is None:
+        return f"Couldn't tell which day '{day}' means. Try 'tomorrow', 'Friday', or 'Dec 18'."
+    try:
+        if on:
+            found = fetch_agenda(datetime.combine(on, datetime.min.time()), days=1)
+        else:
+            found = fetch_agenda(now, days=SEARCH_DAYS)
+    except GoogleError as err:
+        return f"Couldn't read your calendar: {str(err).rstrip('.')}."
+    return _delete_one(title, _matching(found, title), on)
+
+
+def _matching(events: list[Event], title: str) -> list[Event]:
+    """Events with exactly that title (any capitals). If there are none, events whose title contains it."""
+    wanted = title.strip().lower()
+    exact = [e for e in events if e.title.lower() == wanted]
+    return exact or [e for e in events if wanted in e.title.lower()]
+
+
+def _delete_one(title: str, matches: list[Event], on: date | None) -> str:
+    """Delete matches[0] after the passcode box, but only if it's the ONLY match (never guess which one)."""
+    if not matches:
+        where = f"on {_day_text(on)}" if on else f"in the next {SEARCH_DAYS} days"
+        return f"Nothing called '{title.strip()}' on your calendar {where}."
+    if len(matches) > 1:
+        names = "; ".join(_describe(e) for e in matches[:MATCHES_LISTED])
+        return (f"Didn't delete anything: {len(matches)} events match '{title.strip()}' ({names}). "
+                "Say which day, or the full title.")
+    event = matches[0]
+    if not event.id:
+        return f"Couldn't delete '{event.title}': Google didn't say which event it is."
+    # The box shows the EXACT title and day, so a wrong match gets caught by the person, not deleted
+    just_one = " Just this one; the other repeats stay." if event.repeats else ""
+    # Imported here, not at the top: confirm_box defines window classes (like Ticker) that clash with hub.py's
+    # when the FIVES window loads this file. Only one class per name is allowed in a program.
+    import confirm_box
+    if not confirm_box.ask(f"Delete {_describe(event)}?{just_one}"):
+        return f"Didn't delete '{event.title}': it wasn't confirmed in the passcode box."
+    try:
+        gc.call("DELETE", f"{EVENTS_PATH}/{urllib.parse.quote(event.id, safe='')}")
+    except GoogleError as err:
+        return f"Couldn't delete '{event.title}': {str(err).rstrip('.')}."
+    if event.repeats:                                # one day's copy doesn't go to the Bin, so don't promise it
+        return f"Deleted {_describe(event)}. The other repeats are still there."
+    return f"Deleted {_describe(event)}. Google Calendar keeps it in its Bin for 30 days if you want it back."
+
+
+def _day_text(day: date) -> str:
+    """'Fri Dec 18' (no leading zero)."""
+    return f"{day:%a %b} {day.day}"
+
+
+def _describe(event: Event) -> str:
+    """"'Dentist' on Fri Dec 18, 3:00 pm" """
+    return f"'{event.title}' on {_day_text(event.start.date())}, {time_text(event)}"
 
 
 if __name__ == "__main__":
