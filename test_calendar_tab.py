@@ -193,6 +193,24 @@ class Adding(Base):
             self.assertIn("isn't connected", ct.add_all())
 
 
+class Actions(Base):
+    def test_add_events_only_makes_drafts(self):
+        import actions
+        with mock.patch.object(ct.gc, "call") as called:
+            said = actions.run("add_events", text="Gym tomorrow 7am")
+        called.assert_not_called()                                  # show me first: nothing reached Google
+        self.assertEqual(len(ct.tab.drafts), 1)
+        self.assertIn("ADD TO CALENDAR", said)
+
+    def test_calendar_actions_exist_and_never_crash(self):
+        import actions
+        with mock.patch.object(ct, "fetch_agenda", side_effect=RuntimeError("boom")):
+            said = actions.run("list_events", days=2)
+        self.assertIn("went wrong", said)
+        for name in ("show_calendar", "list_events", "add_events", "add_drafts", "connect_google"):
+            self.assertIn(name, actions.ACTIONS)
+
+
 class TimeZone(unittest.TestCase):
     def test_reads_the_macs_zone(self):
         with mock.patch.object(ct.os.path, "realpath", return_value="/var/db/timezone/zoneinfo/America/New_York"):

@@ -190,6 +190,12 @@ def icon(name, cx, cy, c, k=1.0):
         for dy, knob in ((-5, 4), (5, -4)):
             line([(cx - 10 * s, cy + dy * s), (cx + 10 * s, cy + dy * s)], c, 2.2 * k)
             circle(cx + knob * s, cy + dy * s, 3.8 * s, fill=c)
+    elif name == "calendar":                               # a calendar page with two rings on top
+        left, right, top, bottom = cx - 10 * s, cx + 10 * s, cy - 7 * s, cy + 10 * s
+        line([(left, top), (right, top), (right, bottom), (left, bottom), (left, top)], c, 2.2 * k)
+        line([(left, cy - 1 * s), (right, cy - 1 * s)], c, 1.8 * k)
+        for ring in (-5, 5):
+            line([(cx + ring * s, top - 4 * s), (cx + ring * s, top + 3 * s)], c, 2.4 * k)
     else:                                                  # a window we have no picture for yet
         circle(cx, cy, 8 * s, stroke=c, width=2.0 * k)
 
