@@ -160,24 +160,42 @@ def token() -> str:
     return _remember(reply, keys)["access_token"]
 
 
+UNAUTHORIZED = 401                                   # Google's "that key doesn't work (anymore)"
+
+
 def call(method: str, path: str, body: dict | None = None, **params) -> dict:
     """Ask Google Calendar's API something, e.g. call("GET", "/calendars/primary/events", maxResults=5).
     method is "GET", "POST" (add) or "DELETE". body is sent as JSON."""
     url = API + path + ("?" + urllib.parse.urlencode(params) if params else "")
-    headers = {"Authorization": "Bearer " + token(), "Content-Type": "application/json"}
     data = json.dumps(body).encode() if body is not None else None
-    req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=15) as reply:
-            text = reply.read()
+        text = _send(method, url, data)
     except urllib.error.HTTPError as err:
-        raise GoogleError(f"Google Calendar said no to {path} ({err.code})", err.code)
+        if err.code != UNAUTHORIZED:
+            raise GoogleError(f"Google Calendar said no to {path} ({err.code})", err.code)
+        # The short key stopped working early (e.g. you removed FIVES in your Google account). Throw it away
+        # and try once more: token() then asks Google for a new one, which marks RECONNECT if Google says no.
+        save_keys({k: v for k, v in load_keys().items() if k != "access_token"})
+        try:
+            text = _send(method, url, data)
+        except urllib.error.HTTPError as again:
+            raise GoogleError(f"Google Calendar said no to {path} ({again.code})", again.code)
+        except OSError as again:
+            raise GoogleError(f"couldn't reach Google ({again})")
     except OSError as err:
         raise GoogleError(f"couldn't reach Google ({err})")
     try:
         return json.loads(text) if text else {}
     except ValueError:
         return {}
+
+
+def _send(method: str, url: str, data: bytes | None) -> bytes:
+    """One try at a Google Calendar request with the current key. Lets urllib's errors through to call()."""
+    headers = {"Authorization": "Bearer " + token(), "Content-Type": "application/json"}
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=15) as reply:
+        return reply.read()
 
 
 # ---- the sign-in (PKCE) ------------------------------------------------------------------------------

@@ -11,6 +11,7 @@ import json
 import tempfile
 import time
 import unittest
+import urllib.error
 import urllib.parse
 from pathlib import Path
 from unittest import mock
@@ -203,6 +204,30 @@ class CallingGoogle(TempKeys):
         with mock.patch("urllib.request.urlopen", return_value=reply) as opened:
             self.assertEqual(gc.call("GET", "/calendars/primary"), {"id": "x"})
         self.assertEqual(opened.call_args[0][0].get_header("Authorization"), "Bearer a")
+
+
+    def _unauthorized(self):
+        return urllib.error.HTTPError("https://x", 401, "Unauthorized", {}, None)
+
+    def test_a_401_swaps_the_key_once_and_tries_again(self):
+        # Google can cancel the key in the middle of the hour the short key lasts. Get a fresh one and retry.
+        gc.save_keys({"refresh_token": "r", "access_token": "stale", "expires_at": time.time() + 600})
+        reply = mock.MagicMock()
+        reply.__enter__.return_value.read.return_value = b'{"id": "x"}'
+        with mock.patch("urllib.request.urlopen", side_effect=[self._unauthorized(), reply]) as opened, \
+                mock.patch.object(gc, "_post_token", return_value={"access_token": "fresh", "expires_in": 3600}):
+            self.assertEqual(gc.call("GET", "/calendars/primary"), {"id": "x"})
+        self.assertEqual(opened.call_args[0][0].get_header("Authorization"), "Bearer fresh")
+
+    def test_a_401_with_a_cancelled_key_asks_for_reconnect(self):
+        gc.save_keys({"refresh_token": "r", "access_token": "stale", "expires_at": time.time() + 600})
+        cancelled = GoogleError("signed out", 400, expired=True)
+        with mock.patch("urllib.request.urlopen", side_effect=self._unauthorized()), \
+                mock.patch.object(gc, "_post_token", side_effect=cancelled):
+            with self.assertRaises(GoogleError) as caught:
+                gc.call("GET", "/calendars/primary")
+        self.assertTrue(caught.exception.expired)
+        self.assertTrue(gc.needs_reconnect())
 
 
 if __name__ == "__main__":
