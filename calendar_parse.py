@@ -86,7 +86,8 @@ def _find_dates(text: str, now: datetime) -> list[tuple[datetime, bool, int, int
     return [(when, ctx.hasTime, first, last) for when, ctx, first, last, _ in found]
 
 
-def _parse_date(text: str, now: datetime) -> date | None:
+def parse_date(text: str, now: datetime) -> date | None:
+    """The first day mentioned in text ("tomorrow", "Friday", "Dec 18"), or None. calendar_tab.py uses it too."""
     found = _find_dates(text, now)
     return found[0][0].date() if found else None
 
@@ -109,7 +110,7 @@ def extract_recurrence(text: str, now: datetime) -> tuple[Recurrence | None, str
     until = None
     match = UNTIL_RE.search(cleaned)
     if match:
-        until = _parse_date(match.group(1), now)
+        until = parse_date(match.group(1), now)
         if until:
             cleaned = cleaned.replace(match.group(0), " ", 1)
 

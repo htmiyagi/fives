@@ -144,3 +144,13 @@ from music_tools import (add_to_playlist, delete_playlist, make_playlist, music_
 for music_tool in (play_music, music_controls, queue_song, now_playing, make_playlist, add_to_playlist,
                    delete_playlist):
     tool(music_tool)
+
+
+# ---------------------------------------------------------------------------
+# Calendar. The code lives in calendar_tab.py. Only delete_event for now: it asks for your passcode itself, so it
+# can't happen with nobody looking. (Adding needs the draft cards in the FIVES window first; see actions.py.)
+# ---------------------------------------------------------------------------
+from calendar_tab import delete_event  # noqa: E402
+from music_tools import never_crash  # noqa: E402
+
+tool(never_crash(delete_event))

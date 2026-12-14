@@ -243,6 +243,119 @@ class Actions(Base):
             self.assertIn(name, actions.ACTIONS)
 
 
+class Deleting(Base):
+    """delete_event: Rex's tool. Google and the passcode box are fakes; NOW is Monday Dec 14, 9 am."""
+    def setUp(self):
+        super().setUp()
+        self.events = []                                            # what the fake Google calendar holds
+        self.deleted = []                                           # ids the fake Google was told to delete
+        self.searched = []                                          # the timeMin of each search
+        self.box = self.fake(ct.confirm_box, "ask", return_value=True)
+        self.fake(ct, "_now", return_value=NOW)
+        self.fake(ct.gc, "call", side_effect=self.fake_google)
+
+    def fake(self, thing, name, **how):
+        """Swap thing.name for a fake for this one test (undone afterwards)."""
+        patcher = mock.patch.object(thing, name, **how)
+        self.addCleanup(patcher.stop)
+        return patcher.start()
+
+    def add(self, title, start, event_id, repeats=False):
+        item = google_event(title, start, repeats=repeats)
+        item["id"] = event_id
+        self.events.append(item)
+
+    def fake_google(self, method, path, body=None, **params):
+        if method == "DELETE":
+            self.deleted.append(path.rsplit("/", 1)[1])
+            return {}
+        self.searched.append(params["timeMin"])
+        return {"items": self.events}
+
+    def test_deletes_only_after_the_box_says_yes(self):
+        self.add("Dentist", "2026-12-18T15:00:00", "d1")
+        reply = ct.delete_event("dentist")
+        self.assertEqual(self.deleted, ["d1"])
+        question = self.box.call_args.args[0]
+        self.assertIn("'Dentist'", question)                        # the box shows the EXACT title...
+        self.assertIn("Fri Dec 18", question)                       # ...and the day, so you know which one
+        self.assertTrue(reply.startswith("Deleted 'Dentist'"))
+
+    def test_nothing_is_deleted_when_the_box_says_no(self):
+        self.add("Dentist", "2026-12-18T15:00:00", "d1")
+        self.box.return_value = False
+        reply = ct.delete_event("Dentist")
+        self.assertEqual(self.deleted, [])
+        self.assertEqual(reply, "Didn't delete 'Dentist': it wasn't confirmed in the passcode box.")
+
+    def test_several_matches_deletes_nothing_and_lists_them(self):
+        self.add("Gym", "2026-12-15T07:00:00", "g1")
+        self.add("Gym", "2026-12-17T07:00:00", "g2")
+        reply = ct.delete_event("gym")
+        self.box.assert_not_called()                                # never guess which one
+        self.assertEqual(self.deleted, [])
+        self.assertTrue(reply.startswith("Didn't delete anything"))
+        self.assertIn("Tue Dec 15", reply)
+        self.assertIn("Thu Dec 17", reply)
+
+    def test_a_day_narrows_the_search(self):
+        self.add("Gym", "2026-12-15T07:00:00", "g1")
+        ct.delete_event("gym", day="tomorrow")
+        self.assertTrue(self.searched[0].startswith("2026-12-15T00:00:00"))   # only tomorrow was searched
+        self.assertEqual(self.deleted, ["g1"])
+
+    def test_exact_title_beats_a_partial_one(self):
+        self.add("Gym", "2026-12-15T07:00:00", "g1")
+        self.add("Gym with Sam", "2026-12-16T07:00:00", "g2")
+        ct.delete_event("gym")
+        self.assertEqual(self.deleted, ["g1"])
+
+    def test_part_of_the_title_is_enough(self):
+        self.add("CS31 lecture", "2026-12-15T10:00:00", "c1")
+        ct.delete_event("cs31")
+        self.assertEqual(self.deleted, ["c1"])
+
+    def test_repeating_event_deletes_just_that_one(self):
+        self.add("CS31 lecture", "2026-12-15T10:00:00", "c1_20261215T180000Z", repeats=True)
+        ct.delete_event("CS31 lecture")
+        self.assertIn("Just this one", self.box.call_args.args[0])
+        self.assertEqual(self.deleted, ["c1_20261215T180000Z"])
+
+    def test_nothing_called_that(self):
+        reply = ct.delete_event("Dentist")
+        self.box.assert_not_called()
+        self.assertTrue(reply.startswith("Nothing called 'Dentist'"))
+
+    def test_unreadable_day(self):
+        reply = ct.delete_event("Gym", day="asdf")
+        self.assertTrue(reply.startswith("Couldn't tell which day"))
+        self.assertEqual(self.searched, [])
+
+    def test_no_title(self):
+        self.assertTrue(ct.delete_event("  ").startswith("Couldn't delete"))
+        self.assertEqual(self.searched, [])
+
+    def test_not_connected(self):
+        with mock.patch.object(ct.gc, "connected", return_value=False):
+            reply = ct.delete_event("Gym")
+        self.assertTrue(reply.startswith("Couldn't delete"))
+        self.assertIn("isn't connected", reply)
+        self.assertEqual(self.searched, [])
+
+    def test_google_saying_no_is_a_sentence(self):
+        self.add("Dentist", "2026-12-18T15:00:00", "d1")
+        ct.gc.call.side_effect = [{"items": self.events}, GoogleError("Google Calendar said no (410)", 410)]
+        reply = ct.delete_event("Dentist")
+        self.assertTrue(reply.startswith("Couldn't delete 'Dentist'"))
+        self.assertIn("410", reply)
+
+    def test_rex_has_the_tool_and_it_never_crashes(self):
+        import tools
+        rex_tool = {fn.__name__: fn for fn in tools.TOOLS}["delete_event"]
+        ct.gc.call.side_effect = RuntimeError("boom")
+        self.assertIn("went wrong", rex_tool("Gym"))
+
+
 class TimeZone(unittest.TestCase):
     def test_reads_the_macs_zone(self):
         with mock.patch.object(ct.os.path, "realpath", return_value="/var/db/timezone/zoneinfo/America/New_York"):
