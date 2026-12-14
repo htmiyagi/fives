@@ -50,6 +50,12 @@ class SavedKey(TempKeys):
         gc.save_keys({"refresh_token": "r"})
         self.assertEqual(gc.KEYS.stat().st_mode & 0o777, 0o600)
 
+    def test_key_file_is_private_from_the_start(self):
+        # Even with no "lock it afterwards" step, the file must be born readable only by you.
+        with mock.patch.object(gc.os, "chmod"):
+            gc.save_keys({"refresh_token": "r"})
+        self.assertEqual(gc.KEYS.stat().st_mode & 0o777, 0o600)
+
     def test_disconnect_forgets_and_cancels_at_google(self):
         gc.save_keys({"refresh_token": "r"})
         gc.disconnect()

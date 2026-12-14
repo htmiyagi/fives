@@ -68,8 +68,12 @@ def load_keys() -> dict:
 
 
 def save_keys(keys: dict) -> None:
-    KEYS.write_text(json.dumps(keys, indent=2) + "\n")
-    os.chmod(KEYS, 0o600)                            # only you can read it
+    # Create the file already private (0o600 = only you can read/write), so it's never readable by others,
+    # not even for the split second between "write it" and "lock it".
+    handle = os.open(KEYS, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(handle, "w") as file:
+        file.write(json.dumps(keys, indent=2) + "\n")
+    os.chmod(KEYS, 0o600)                            # an older file made before this fix gets locked too
 
 
 def connected() -> bool:
